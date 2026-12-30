@@ -2,17 +2,21 @@ using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace TinyAsr.Kernels;
 
 /// <summary>
 /// Row-major integer weights (n x k) with one scale per group of columns.
 /// Int4 codes are expanded to int8 in -8..7 at load. GEMM dequantizes a panel of
-/// outputs once per Apply and reuses it across all input rows (Magika-style).
+/// outputs once per Apply and reuses it across input rows (Magika / SimdPaddleOCR style),
+/// with AVX2/FMA (and AVX-512 when available) broadcast-FMA microkernels.
 /// </summary>
 public sealed class QuantMatrix
 {
     const int Panel = 8;
+    const int Mr = 8;
     public int N { get; }
     public int K { get; }
     public int Group { get; }
@@ -86,53 +90,99 @@ public sealed class QuantMatrix
         float[] panel = ArrayPool<float>.Shared.Rent(K * Panel);
         try
         {
-            Span<float> acc = stackalloc float[Panel];
+            bool avx2 = Avx2.IsSupported;
+            bool fma = Fma.IsSupported;
             for (int j0 = 0; j0 < N; j0 += Panel)
             {
                 int width = Math.Min(Panel, N - j0);
                 DequantPanel(panel, j0, width, ng);
 
-                for (int i = 0; i < m; i++)
-                {
-                    ReadOnlySpan<float> ai = a.Slice(i * K, K);
-                    Span<float> yi = y.Slice(i * N + j0, width);
-                    acc.Clear();
-
-                    if (width == Panel)
-                    {
-                        // Fully unrolled 8-wide inner product over K.
-                        for (int p = 0; p < K; p++)
-                        {
-                            float av = ai[p];
-                            int baseP = p * Panel;
-                            acc[0] += av * panel[baseP];
-                            acc[1] += av * panel[baseP + 1];
-                            acc[2] += av * panel[baseP + 2];
-                            acc[3] += av * panel[baseP + 3];
-                            acc[4] += av * panel[baseP + 4];
-                            acc[5] += av * panel[baseP + 5];
-                            acc[6] += av * panel[baseP + 6];
-                            acc[7] += av * panel[baseP + 7];
-                        }
-                    }
-                    else
-                    {
-                        for (int p = 0; p < K; p++)
-                        {
-                            float av = ai[p];
-                            int baseP = p * Panel;
-                            for (int j = 0; j < width; j++)
-                                acc[j] += av * panel[baseP + j];
-                        }
-                    }
-
-                    for (int j = 0; j < width; j++) yi[j] += acc[j];
-                }
+                if (width == Panel && avx2)
+                    GemmPanelAvx2(a, m, y, j0, panel, fma);
+                else
+                    GemmPanelScalar(a, m, y, j0, width, panel);
             }
         }
         finally
         {
             ArrayPool<float>.Shared.Return(panel);
+        }
+    }
+
+    void GemmPanelAvx2(ReadOnlySpan<float> a, int m, Span<float> y, int j0, float[] panel, bool fma)
+    {
+        int i = 0;
+        // Multi-row tiles share panel loads.
+        for (; i + Mr <= m; i += Mr)
+            KernelAvx2_Mx8(a, i, Mr, y, j0, panel, fma);
+        for (; i + 4 <= m; i += 4)
+            KernelAvx2_Mx8(a, i, 4, y, j0, panel, fma);
+        for (; i < m; i++)
+            KernelAvx2_Mx8(a, i, 1, y, j0, panel, fma);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    void KernelAvx2_Mx8(ReadOnlySpan<float> a, int i0, int rows, Span<float> y, int j0, float[] panel, bool fma)
+    {
+        // Up to 8 row accumulators of 8 outputs.
+        Vector256<float> z0 = Vector256<float>.Zero, z1 = Vector256<float>.Zero, z2 = Vector256<float>.Zero, z3 = Vector256<float>.Zero;
+        Vector256<float> z4 = Vector256<float>.Zero, z5 = Vector256<float>.Zero, z6 = Vector256<float>.Zero, z7 = Vector256<float>.Zero;
+
+        ref float aBase = ref MemoryMarshal.GetReference(a);
+        ref float pBase = ref panel[0];
+        int k = K;
+
+        for (int p = 0; p < k; p++)
+        {
+            Vector256<float> bv = Vector256.LoadUnsafe(ref Unsafe.Add(ref pBase, p * Panel));
+            if (rows > 0) z0 = Madd(Vector256.Create(Unsafe.Add(ref aBase, i0 * k + p)), bv, z0, fma);
+            if (rows > 1) z1 = Madd(Vector256.Create(Unsafe.Add(ref aBase, (i0 + 1) * k + p)), bv, z1, fma);
+            if (rows > 2) z2 = Madd(Vector256.Create(Unsafe.Add(ref aBase, (i0 + 2) * k + p)), bv, z2, fma);
+            if (rows > 3) z3 = Madd(Vector256.Create(Unsafe.Add(ref aBase, (i0 + 3) * k + p)), bv, z3, fma);
+            if (rows > 4) z4 = Madd(Vector256.Create(Unsafe.Add(ref aBase, (i0 + 4) * k + p)), bv, z4, fma);
+            if (rows > 5) z5 = Madd(Vector256.Create(Unsafe.Add(ref aBase, (i0 + 5) * k + p)), bv, z5, fma);
+            if (rows > 6) z6 = Madd(Vector256.Create(Unsafe.Add(ref aBase, (i0 + 6) * k + p)), bv, z6, fma);
+            if (rows > 7) z7 = Madd(Vector256.Create(Unsafe.Add(ref aBase, (i0 + 7) * k + p)), bv, z7, fma);
+        }
+
+        AddStore(y, i0 + 0, j0, z0);
+        if (rows > 1) AddStore(y, i0 + 1, j0, z1);
+        if (rows > 2) AddStore(y, i0 + 2, j0, z2);
+        if (rows > 3) AddStore(y, i0 + 3, j0, z3);
+        if (rows > 4) AddStore(y, i0 + 4, j0, z4);
+        if (rows > 5) AddStore(y, i0 + 5, j0, z5);
+        if (rows > 6) AddStore(y, i0 + 6, j0, z6);
+        if (rows > 7) AddStore(y, i0 + 7, j0, z7);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static Vector256<float> Madd(Vector256<float> a, Vector256<float> b, Vector256<float> c, bool fma)
+        => fma ? Fma.MultiplyAdd(a, b, c) : Avx.Add(Avx.Multiply(a, b), c);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    void AddStore(Span<float> y, int row, int j0, Vector256<float> z)
+    {
+        ref float dst = ref y[row * N + j0];
+        Vector256<float> prev = Vector256.LoadUnsafe(ref dst);
+        Avx.Add(prev, z).StoreUnsafe(ref dst);
+    }
+
+    void GemmPanelScalar(ReadOnlySpan<float> a, int m, Span<float> y, int j0, int width, float[] panel)
+    {
+        Span<float> acc = stackalloc float[Panel];
+        for (int i = 0; i < m; i++)
+        {
+            ReadOnlySpan<float> ai = a.Slice(i * K, K);
+            Span<float> yi = y.Slice(i * N + j0, width);
+            acc.Clear();
+            for (int p = 0; p < K; p++)
+            {
+                float av = ai[p];
+                int baseP = p * Panel;
+                for (int j = 0; j < width; j++)
+                    acc[j] += av * panel[baseP + j];
+            }
+            for (int j = 0; j < width; j++) yi[j] += acc[j];
         }
     }
 
