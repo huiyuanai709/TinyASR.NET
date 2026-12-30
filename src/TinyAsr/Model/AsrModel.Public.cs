@@ -1,0 +1,70 @@
+using System.Text;
+using TinyAsr.Audio;
+
+namespace TinyAsr.Model;
+
+public readonly struct AsrToken
+{
+    public uint Id { get; init; }
+    public uint Frame { get; init; }
+    public float LogP { get; init; }
+}
+
+public sealed class LangInfo
+{
+    public required string Code { get; init; }
+    public string Own { get; init; } = "";
+    public string Units { get; init; } = "word";
+}
+
+public sealed partial class AsrModel
+{
+    public IReadOnlyList<string> Pieces { get; private init; } = [];
+    public IReadOnlyList<LangInfo> Languages { get; private init; } = [];
+
+    public static AsrModel Load(string path) => FromArchive(Tzf.TzfArchive.Load(path));
+
+    public int ResolveLang(string lang)
+    {
+        if (string.IsNullOrWhiteSpace(lang)) return 0;
+        for (int i = 0; i < Languages.Count; i++)
+            if (string.Equals(Languages[i].Code, lang, StringComparison.OrdinalIgnoreCase)) return i;
+        string b = lang.Split('-', '_')[0];
+        for (int i = 0; i < Languages.Count; i++)
+            if (Languages[i].Code.StartsWith(b, StringComparison.OrdinalIgnoreCase)) return i;
+        throw new ArgumentException($"language '{lang}' not in model");
+    }
+
+    public string Transcribe(string wavPath, string lang = "")
+        => Transcribe(WavReader.ReadMono16k(wavPath), lang);
+
+    public string Transcribe(float[] audio, string lang = "")
+    {
+        int li = ResolveLang(lang);
+        return TokensToText(Full(audio, li), li);
+    }
+
+    public string TokensToText(List<AsrToken> toks, int lang)
+    {
+        var sb = new StringBuilder();
+        bool first = true;
+        string units = Languages[lang].Units;
+        foreach (AsrToken tok in toks)
+        {
+            if (tok.Id == 0 || tok.Id >= (uint)Pieces.Count) continue;
+            string piece = Pieces[(int)tok.Id];
+            if (piece.Length >= 2 && piece[0] == '<' && piece[^1] == '>') continue;
+            if (piece.Length > 0 && piece[0] == '▁')
+            {
+                if (!first && units != "char") sb.Append(' ');
+                sb.Append(piece.AsSpan(1));
+            }
+            else
+            {
+                sb.Append(piece);
+            }
+            first = false;
+        }
+        return sb.ToString().Trim();
+    }
+}

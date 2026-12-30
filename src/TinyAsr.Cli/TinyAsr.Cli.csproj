@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>TinyAsr.Cli</RootNamespace>
+    <AssemblyName>TinyAsr.Cli</AssemblyName>
+    <PublishAot>false</PublishAot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TinyAsr\TinyAsr.csproj" />
+  </ItemGroup>
+</Project>

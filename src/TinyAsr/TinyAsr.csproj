@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>TinyAsr</RootNamespace>
+    <AssemblyName>TinyAsr</AssemblyName>
+    <Description>Pure managed .NET port of Telegram tinyasr (Zipformer/Zapformer INT4 ASR).</Description>
+    <PackageId>TinyAsr</PackageId>
+    <Version>0.1.0</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+  </PropertyGroup>
+</Project>
