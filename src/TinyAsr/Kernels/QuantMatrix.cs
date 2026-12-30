@@ -1,5 +1,7 @@
 using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace TinyAsr.Kernels;
 
@@ -81,67 +83,80 @@ public sealed class QuantMatrix
         }
 
         int ng = K / Group;
-        int vec = Vector<float>.Count;
-        // Panel-major scratch: K x Panel (column j of panel at panel[p*Panel + j])
         float[] panel = ArrayPool<float>.Shared.Rent(K * Panel);
         try
         {
+            Span<float> acc = stackalloc float[Panel];
             for (int j0 = 0; j0 < N; j0 += Panel)
             {
                 int width = Math.Min(Panel, N - j0);
-                // dequantize panel columns
-                for (int j = 0; j < width; j++)
-                {
-                    int src = j0 + j;
-                    for (int g = 0; g < ng; g++)
-                    {
-                        float scale = _scales[src * ng + g];
-                        int c0 = g * Group;
-                        int codeBase = src * K + c0;
-                        for (int p = 0; p < Group; p++)
-                            panel[(c0 + p) * Panel + j] = _codes[codeBase + p] * scale;
-                    }
-                }
-                for (int j = width; j < Panel; j++)
-                {
-                    for (int p = 0; p < K; p++)
-                        panel[p * Panel + j] = 0;
-                }
+                DequantPanel(panel, j0, width, ng);
 
                 for (int i = 0; i < m; i++)
                 {
                     ReadOnlySpan<float> ai = a.Slice(i * K, K);
                     Span<float> yi = y.Slice(i * N + j0, width);
-                    if (width == Panel && Vector.IsHardwareAccelerated && Vector<float>.Count >= 4)
+                    acc.Clear();
+
+                    if (width == Panel)
                     {
-                        // accumulate Panel outputs
-                        float[] acc = new float[Panel];
-                        Array.Clear(acc);
+                        // Fully unrolled 8-wide inner product over K.
                         for (int p = 0; p < K; p++)
                         {
                             float av = ai[p];
                             int baseP = p * Panel;
-                            for (int j = 0; j < Panel; j++)
-                                acc[j] += av * panel[baseP + j];
+                            acc[0] += av * panel[baseP];
+                            acc[1] += av * panel[baseP + 1];
+                            acc[2] += av * panel[baseP + 2];
+                            acc[3] += av * panel[baseP + 3];
+                            acc[4] += av * panel[baseP + 4];
+                            acc[5] += av * panel[baseP + 5];
+                            acc[6] += av * panel[baseP + 6];
+                            acc[7] += av * panel[baseP + 7];
                         }
-                        for (int j = 0; j < Panel; j++) yi[j] += acc[j];
                     }
                     else
                     {
-                        for (int j = 0; j < width; j++)
+                        for (int p = 0; p < K; p++)
                         {
-                            float sum = 0;
-                            for (int p = 0; p < K; p++)
-                                sum += ai[p] * panel[p * Panel + j];
-                            yi[j] += sum;
+                            float av = ai[p];
+                            int baseP = p * Panel;
+                            for (int j = 0; j < width; j++)
+                                acc[j] += av * panel[baseP + j];
                         }
                     }
+
+                    for (int j = 0; j < width; j++) yi[j] += acc[j];
                 }
             }
         }
         finally
         {
             ArrayPool<float>.Shared.Return(panel);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    void DequantPanel(float[] panel, int j0, int width, int ng)
+    {
+        for (int j = 0; j < width; j++)
+        {
+            int src = j0 + j;
+            for (int g = 0; g < ng; g++)
+            {
+                float scale = _scales[src * ng + g];
+                int c0 = g * Group;
+                int codeBase = src * K + c0;
+                int gsz = Group;
+                for (int p = 0; p < gsz; p++)
+                    panel[(c0 + p) * Panel + j] = _codes[codeBase + p] * scale;
+            }
+        }
+        if (width < Panel)
+        {
+            for (int j = width; j < Panel; j++)
+                for (int p = 0; p < K; p++)
+                    panel[p * Panel + j] = 0;
         }
     }
 

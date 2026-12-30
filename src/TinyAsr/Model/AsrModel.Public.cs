@@ -61,6 +61,9 @@ public sealed partial class AsrModel
     public string FormatParagraphs(TinyPar para, IEnumerable<IEnumerable<AsrWord>> pieces, string lang)
         => string.Concat(para.FormatAll(pieces, lang).Select(w => w.Text));
 
+
+
+
     public string Transcribe(float[] audio, string lang = "", int beam = DefaultBeam, ContextGraph? ctx = null)
     {
         int li = ResolveLang(lang);

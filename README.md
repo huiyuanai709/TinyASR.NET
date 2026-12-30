@@ -1,18 +1,19 @@
 # TinyAsr.NET
 
-Pure managed .NET 11 port of [Telegram tinyasr](https://github.com/dkaraush/tinyasr): Zipformer2 INT4/INT8 ASR with no ONNX Runtime and no native inference library.
+Pure managed .NET 11 port of [Telegram tinyasr](https://github.com/dkaraush/tinyasr): Zipformer2 / Zapformer INT4/INT8 ASR with no ONNX Runtime and no native inference library.
 
-Inference follows the same style as [Magika.NET](https://github.com/huiyuanai709/Magika.NET) / [SimdPaddleOCR](https://github.com/huiyuanai709/SimdPaddleOCR): TZF weights stay packed; Linear layers use SIMD panel GEMM over int8 codes × group scales (or float32 when a tensor is already f32). The Zipformer encoder, decoder, joiner, Silero VAD, greedy and modified beam search (RNN-T / TDT) are hand-written managed code with `System.Numerics.Vector`.
+Inference follows the same style as [Magika.NET](https://github.com/huiyuanai709/Magika.NET) / [SimdPaddleOCR](https://github.com/huiyuanai709/SimdPaddleOCR): TZF weights stay packed; Linear layers use SIMD panel GEMM over int8 codes × group scales (or float32 when a tensor is already f32). The Zipformer and Zapformer encoders, decoder (including optional `dec_conv2`), joiner, Silero VAD, greedy and modified beam search (RNN-T / TDT) are hand-written managed code with `System.Numerics.Vector`.
 
 ## Status
 
-Implemented for **Zipformer** TZF3–TZF7 packs (the common multilingual / Chinese packs; shipped `en-es-it-pt` / `zh` have no `arch` field and are Zipformer-only):
+Implemented for **Zipformer** and **Zapformer** (`arch=zapformer` / `arch=1`) TZF3–TZF7 packs:
 
 - TZF loader (`*.tzf` / `*.tzf.gz`) keeping integer tensors packed
 - Packed INT4/INT8 GEMM (`QuantMatrix` + `Linear`) — weights are **not** fully dequantized to f32 at load
 - Kaldi log-mel filterbank (80 bins, matching tinyasr)
-- Zipformer2 encoder (6 stacks, ConvNeXt embed, attention / nonlin / conv modules)
-- Stateless decoder + optional LSTM hybrid decoder
+- Zipformer2 encoder (ConvNeXt embed, attention / nonlin / conv modules)
+- Zapformer encoder (`zapformer_v10` causal stacks, angular relative attention, optional conv modules)
+- Stateless decoder + optional LSTM hybrid decoder + optional `dec_conv2` (TZF7 Zapformer)
 - Joiner + per-language output rows
 - Greedy and modified beam search (default beam=4) for RNN-T and TDT
 - Silero VAD (v5/v6 16 kHz) via a minimal ONNX weight reader
@@ -22,9 +23,10 @@ Implemented for **Zipformer** TZF3–TZF7 packs (the common multilingual / Chine
 - Managed **tinylid** (TLID v1) and **tinypar** (TPAR4)
 - CLI: one-shot transcription and `--session` live mode
 
-Not in this build yet:
+Remaining gaps:
 
-- Zapformer (`arch=zapformer` / `arch=1`) packs — **none of the currently shipped packs use it** (checked `en-es-it-pt` / `zh` metas: no `arch`, no zap tensors)
+- Direct INT4 matmul without expanding codes to int8 panels (still dequant-to-float per panel)
+- Bit-exact Zapformer encoder parity on every frame (small FP drift vs Rust; transcripts match)
 
 ## Models
 

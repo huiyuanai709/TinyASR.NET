@@ -1,12 +1,14 @@
 using TinyAsr.Audio;
 using TinyAsr.Context;
 using TinyAsr.Kernels;
+using TinyAsr.Zapformer;
 using TinyAsr.Zipformer;
 
 namespace TinyAsr.Model;
 
 public sealed partial class AsrModel
 {
+    ZapEncoder? _zap;
     Embed _embed = null!;
     List<Stack> _stacks = null!;
     float[] _outDown = null!;
@@ -14,6 +16,7 @@ public sealed partial class AsrModel
     List<float[]> _langDec = null!;
     float[] _decEmb = null!;
     float[] _decConv = null!;
+    DecConv2? _decConv2;
     int _decDim, _context, _posDim;
     Linear _joinerEnc = null!, _joinerDec = null!;
     List<(Linear Out, uint[] Ids)> _joinerOut = null!;
@@ -27,6 +30,7 @@ public sealed partial class AsrModel
     internal int ContextSize => _context;
     internal int LeftContext => _left;
     internal int ChunkSize => _chunk;
+    internal bool IsZapformer => _zap is not null;
     internal Embed Embed => _embed;
     internal IReadOnlyList<Stack> Stacks => _stacks;
     internal float[] OutDownWeights => _outDown;
@@ -103,12 +107,21 @@ public sealed partial class AsrModel
 
     (float[] enc, int te) EncodeFull(float[] feats, int t, int lang)
     {
+        if (_zap is not null)
+            return _zap.Encode(feats, t, _langVec[lang], chunkSize: 0, leftFrames: 0);
+
         var (e, tc) = _embed.Forward(feats, t);
         float[] lv = _langVec[lang];
         for (int i = 0; i < tc; i++)
             for (int c = 0; c < lv.Length; c++)
                 e[i * lv.Length + c] += lv[c];
         return Encode(e, tc);
+    }
+
+    internal (float[] enc, int te) EncodeZapStream(float[] feats, int t, int lang)
+    {
+        if (_zap is null) throw new InvalidOperationException("not a Zapformer model");
+        return _zap.Encode(feats, t, _langVec[lang], _chunk, _left);
     }
 
     (float[] enc, int te) Encode(float[] x, int t, List<LayerState[]>? states = null, ReadOnlySpan<bool> masked = default)
@@ -263,20 +276,67 @@ public sealed partial class AsrModel
     float[] DecoderY(List<uint> ctx)
     {
         int d = _decDim, c = _context;
-        float[] rows = new float[c * d];
+        if (_decConv2 is DecConv2 c2)
+        {
+            int k2 = c2.K2;
+            int k1 = c + 1 - k2;
+            float[] rows = new float[c * d];
+            for (int idx = 0; idx < c; idx++)
+                Array.Copy(_decEmb, (int)ctx[ctx.Count - c + idx] * d, rows, idx * d, d);
+
+            float[] h1 = new float[k2 * d];
+            for (int t = 0; t < k2; t++)
+            {
+                for (int o = 0; o < d; o++)
+                {
+                    int g = o / 4;
+                    float a = 0;
+                    for (int ii = 0; ii < 4; ii++)
+                        for (int k = 0; k < k1; k++)
+                            a += _decConv[(o * 4 + ii) * k1 + k] * rows[(t + k) * d + g * 4 + ii];
+                    h1[t * d + o] = MathF.Max(a, 0);
+                }
+            }
+
+            float[] dw = new float[d];
+            for (int o = 0; o < d; o++)
+            {
+                float a = c2.DwB[o];
+                for (int t = 0; t < k2; t++)
+                    a += c2.DwW[o * k2 + t] * h1[t * d + o];
+                dw[o] = a;
+            }
+
+            float[] y = new float[d];
+            Array.Copy(h1, (k2 - 1) * d, y, 0, d);
+            float[] vg = c2.LinIn.Apply(dw, 1);
+            int half = d / 2;
+            float[] mid = new float[half];
+            for (int j = 0; j < half; j++)
+            {
+                float g = vg[half + j];
+                mid[j] = vg[j] * (g * Acts.Sigmoid(g));
+            }
+            float[] res = c2.LinOut.Apply(mid, 1);
+            for (int o = 0; o < d; o++)
+                y[o] += c2.Gate * res[o];
+            return y;
+        }
+
+        float[] rowsPlain = new float[c * d];
         for (int idx = 0; idx < c; idx++)
-            Array.Copy(_decEmb, (int)ctx[ctx.Count - c + idx] * d, rows, idx * d, d);
-        float[] y = new float[d];
+            Array.Copy(_decEmb, (int)ctx[ctx.Count - c + idx] * d, rowsPlain, idx * d, d);
+        float[] yPlain = new float[d];
         for (int o = 0; o < d; o++)
         {
             int g = o / 4;
             float a = 0;
             for (int ii = 0; ii < 4; ii++)
                 for (int k = 0; k < c; k++)
-                    a += _decConv[(o * 4 + ii) * c + k] * rows[k * d + g * 4 + ii];
-            y[o] = MathF.Max(a, 0);
+                    a += _decConv[(o * 4 + ii) * c + k] * rowsPlain[k * d + g * 4 + ii];
+            yPlain[o] = MathF.Max(a, 0);
         }
-        return y;
+        return yPlain;
     }
 
     float[] DecoderOut(List<uint> ctx, float[] h, int lang)

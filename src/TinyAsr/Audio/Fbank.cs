@@ -150,7 +150,7 @@ public sealed class Fbank
             {
                 e += m.W[j] * pow[m.First + j];
             }
-            output[b] = MathF.Log(MathF.Max(e, float.Epsilon));
+            output[b] = MathF.Log(MathF.Max(e, 1.1920929e-7f)); // Rust f32::EPSILON, not float.Epsilon
         }
     }
 

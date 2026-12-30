@@ -4,8 +4,8 @@ using TinyAsr.Zipformer;
 namespace TinyAsr.Model;
 
 /// <summary>
-/// Causal Zipformer streaming pass: 320 ms feature windows with left-context layer state,
-/// greedy decode per completed chunk (matches tinyasr Stream::accept).
+/// Causal streaming pass: Zipformer uses left-context layer state; Zapformer re-encodes a
+/// sliding feature window with chunk/left causal masks (matches tinyasr Stream::chunk).
 /// </summary>
 public sealed class AsrStream
 {
@@ -20,18 +20,24 @@ public sealed class AsrStream
     int _chunks;
     float[] _embedCache;
     readonly List<LayerState[]> _states;
+    readonly List<float> _zapFeats = new();
     int _processed;
     readonly DecodingState _dec;
     bool _finished;
+    readonly bool _isZap;
 
     public AsrStream(AsrModel model, int lang)
     {
         _m = model;
         _lang = lang;
-        _embedCache = new float[3 * Embed.Fw * Embed.C3];
+        _isZap = model.IsZapformer;
+        _embedCache = _isZap ? [] : new float[3 * Embed.Fw * Embed.C3];
         _states = new List<LayerState[]>();
-        foreach (Stack st in model.Stacks)
-            _states.Add(LayerState.ForStack(st, model.LeftContext));
+        if (!_isZap)
+        {
+            foreach (Stack st in model.Stacks)
+                _states.Add(LayerState.ForStack(st, model.LeftContext));
+        }
         _dec = model.NewDecoder(lang);
     }
 
@@ -89,6 +95,37 @@ public sealed class AsrStream
     List<AsrToken> Chunk(float[] feats)
     {
         int win = Window;
+        if (_isZap)
+        {
+            int step = Step;
+            int maxF = 2 * (_m.LeftContext + _m.ChunkSize) + 16;
+            if (_zapFeats.Count == 0)
+            {
+                for (int i = 0; i < win * Fbank.Bins; i++) _zapFeats.Add(feats[i]);
+            }
+            else
+            {
+                int tailStart = (win - step) * Fbank.Bins;
+                for (int i = tailStart; i < win * Fbank.Bins; i++) _zapFeats.Add(feats[i]);
+                int curF = _zapFeats.Count / Fbank.Bins;
+                if (curF > maxF)
+                    _zapFeats.RemoveRange(0, (curF - maxF) * Fbank.Bins);
+            }
+
+            int nf = _zapFeats.Count / Fbank.Bins;
+            float[] zapArr = _zapFeats.ToArray();
+            var (enc, te) = _m.EncodeZapStream(zapArr, nf, _lang);
+            int outStep = Math.Max(_m.ChunkSize / 2, 1);
+            int take = Math.Min(outStep, te);
+            if (take == 0) return [];
+            int encDim = enc.Length / Math.Max(te, 1);
+            int off = (te - take) * encDim;
+            float[] slice = new float[take * encDim];
+            Array.Copy(enc, off, slice, 0, slice.Length);
+            uint frame0 = (uint)(_chunks * outStep);
+            return _m.GreedyStream(slice, take, _lang, _dec, frame0);
+        }
+
         var (x, tc) = _m.Embed.Convs(feats, win, pad: 0);
         int t = tc - 3; // == chunk
         float[] y = _m.Embed.ConvNeXtStream(_embedCache, x, tc, out float[] nextCache);
@@ -105,13 +142,11 @@ public sealed class AsrStream
             masked[j] = j + _processed < left;
         _processed += t;
 
-        var (enc, te) = _m.EncodeStreaming(e, t, _states, masked);
-        uint frame0 = (uint)(_chunks * t / 2);
-        return _m.GreedyStream(enc, te, _lang, _dec, frame0);
+        var (encZ, teZ) = _m.EncodeStreaming(e, t, _states, masked);
+        uint frame0Z = (uint)(_chunks * t / 2);
+        return _m.GreedyStream(encZ, teZ, _lang, _dec, frame0Z);
     }
 
     static ReadOnlySpan<float> CollectionsMarshalAsSpan(List<float> list)
-    {
-        return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list);
-    }
+        => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list);
 }

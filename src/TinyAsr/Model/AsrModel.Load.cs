@@ -1,5 +1,6 @@
 using TinyAsr.Kernels;
 using TinyAsr.Tzf;
+using TinyAsr.Zapformer;
 using TinyAsr.Zipformer;
 
 namespace TinyAsr.Model;
@@ -8,55 +9,65 @@ public sealed partial class AsrModel
 {
     static AsrModel FromArchive(TzfArchive w)
     {
-        if ((w.Text.TryGetValue("arch", out string? arch) && arch == "zapformer") ||
-            (w.Config.TryGetValue("arch", out int ai) && ai == 1))
-        {
-            throw new NotSupportedException("Zapformer packs are not implemented in this build yet.");
-        }
+        bool isZap = (w.Text.TryGetValue("arch", out string? arch) && arch == "zapformer") ||
+                     (w.Config.TryGetValue("arch", out int ai) && ai == 1);
 
-        int nStacks = w.C("n_stacks", 1, 16);
-        int posDim = w.C("pos_dim", 2, 1024);
         int left = w.C("left_context", 0, 1 << 16);
         int chunk = w.C("chunk", 1, 1 << 16);
         int context = w.C("context", 1, 16);
-        
 
-        var stacks = new List<Stack>();
-        for (int s = 0; s < nStacks; s++)
+        ZapEncoder? zap = null;
+        Embed? embed = null;
+        List<Stack> stacks = [];
+        float[] outDown = [];
+        int d0, encDim, posDim = 0;
+
+        if (isZap)
         {
-            int dim = w.C($"encoder_dim.{s}", 4, 4096);
-            int nl = w.C($"num_encoder_layers.{s}", 1, 64);
-            int ds = w.C($"downsampling_factor.{s}", 1, 64);
-            int heads = w.C($"num_heads.{s}", 1, 64);
-            int qd = w.C($"query_head_dim.{s}", 1, 1024);
-            int pd = w.C($"pos_head_dim.{s}", 1, 1024);
-            int kernel = w.C($"cnn_module_kernel.{s}", 1, 255);
-            int half = kernel / 2 + 1;
-            int hid = 3 * dim / 4;
-            string basePath = ds == 1 ? $"encoder.encoders.{s}" : $"encoder.encoders.{s}.encoder";
-            var stack = new Stack { Dim = dim, Ds = ds };
-            for (int l = 0; l < nl; l++)
-            {
-                string p = $"{basePath}.layers.{l}";
-                stack.Layers.Add(LoadLayer(w, p, dim, heads, qd, pd, hid, kernel, half, posDim));
-            }
-            if (ds == 1)
-            {
-                stack.Down = [];
-                stack.Combine = [];
-            }
-            else
-            {
-                stack.Down = TensorUtil.Softmax(w.Vec($"encoder.encoders.{s}.downsample.bias", ds));
-                stack.Combine = w.Vec($"encoder.encoders.{s}.out_combiner.bypass_scale", dim);
-            }
-            stacks.Add(stack);
+            zap = ZapEncoder.Load(w);
+            d0 = zap.D0;
+            encDim = zap.EncDim;
         }
+        else
+        {
+            int nStacks = w.C("n_stacks", 1, 16);
+            posDim = w.C("pos_dim", 2, 1024);
+            for (int s = 0; s < nStacks; s++)
+            {
+                int dim = w.C($"encoder_dim.{s}", 4, 4096);
+                int nl = w.C($"num_encoder_layers.{s}", 1, 64);
+                int ds = w.C($"downsampling_factor.{s}", 1, 64);
+                int heads = w.C($"num_heads.{s}", 1, 64);
+                int qd = w.C($"query_head_dim.{s}", 1, 1024);
+                int pd = w.C($"pos_head_dim.{s}", 1, 1024);
+                int kernel = w.C($"cnn_module_kernel.{s}", 1, 255);
+                int half = kernel / 2 + 1;
+                int hid = 3 * dim / 4;
+                string basePath = ds == 1 ? $"encoder.encoders.{s}" : $"encoder.encoders.{s}.encoder";
+                var stack = new Stack { Dim = dim, Ds = ds };
+                for (int l = 0; l < nl; l++)
+                {
+                    string path = $"{basePath}.layers.{l}";
+                    stack.Layers.Add(LoadLayer(w, path, dim, heads, qd, pd, hid, kernel, half, posDim));
+                }
+                if (ds == 1)
+                {
+                    stack.Down = [];
+                    stack.Combine = [];
+                }
+                else
+                {
+                    stack.Down = TensorUtil.Softmax(w.Vec($"encoder.encoders.{s}.downsample.bias", ds));
+                    stack.Combine = w.Vec($"encoder.encoders.{s}.out_combiner.bypass_scale", dim);
+                }
+                stacks.Add(stack);
+            }
 
-        int d0 = stacks[0].Dim;
-        int encDim = stacks.Max(st => st.Dim);
-        float[] outDown = TensorUtil.Softmax(w.Take("encoder.downsample_output.bias", out _));
-        Embed embed = Embed.Load(w, d0);
+            d0 = stacks[0].Dim;
+            encDim = stacks.Max(st => st.Dim);
+            outDown = TensorUtil.Softmax(w.Take("encoder.downsample_output.bias", out _));
+            embed = Embed.Load(w, d0);
+        }
 
         int nLangs = w.C("n_langs", 1, 256);
         var langs = new List<LangInfo>();
@@ -80,7 +91,23 @@ public sealed partial class AsrModel
 
         float[] demb = w.Take("decoder.embedding.weight", out int[] dd);
         int decDim = TensorUtil.Product(dd, 1);
-        float[] decConv = w.Vec("decoder.conv.weight", decDim * 4 * context);
+        int decConv2K = w.Config.ContainsKey("dec_conv2_k") ? w.C("dec_conv2_k", 0, 16) : 0;
+        int k1 = context;
+        DecConv2? decConv2 = null;
+        if (decConv2K > 1)
+        {
+            k1 = context - (decConv2K - 1);
+            if (k1 <= 0 || decDim % 2 != 0)
+                throw new TzfException("dec_conv2_k / context / dec_dim incompatible");
+            float[] dwW = w.Vec("decoder.conv2_dw.weight", decDim * decConv2K);
+            float[] dwB = w.Vec("decoder.conv2_dw.bias", decDim);
+            Linear linIn = TensorUtil.Linear(w, "decoder.conv2_in", true, decDim, decDim);
+            Linear linOut = TensorUtil.Linear(w, "decoder.conv2_out", false, decDim, decDim / 2);
+            float gate = w.Scalar("decoder.conv2_gate.g");
+            if (!float.IsFinite(gate)) throw new TzfException("decoder.conv2_gate.g");
+            decConv2 = new DecConv2(decConv2K, dwW, dwB, linIn, linOut, gate);
+        }
+        float[] decConv = w.Vec("decoder.conv.weight", decDim * 4 * k1);
 
         var langDec = new List<float[]>();
         if (w.Has("lang_dec.weight"))
@@ -158,13 +185,15 @@ public sealed partial class AsrModel
             Pieces = w.Pieces.ToList(),
             Languages = langs,
         };
-        model._embed = embed;
+        model._zap = zap;
+        model._embed = embed!;
         model._stacks = stacks;
         model._outDown = outDown;
         model._langVec = langVec;
         model._langDec = langDec;
         model._decEmb = demb;
         model._decConv = decConv;
+        model._decConv2 = decConv2;
         model._decDim = decDim;
         model._context = context;
         model._posDim = posDim;

@@ -1,0 +1,706 @@
+using TinyAsr.Kernels;
+using TinyAsr.Tzf;
+
+namespace TinyAsr.Zapformer;
+
+/// <summary>Zapformer (zapformer_v10, causal) encoder — port of tinyasr zapformer.rs.</summary>
+public sealed class ZapEncoder
+{
+    const int Fw = 19;
+    const int C3 = 128;
+    const int NumFreqs = 64;
+
+    readonly ZapEmbed _embed;
+    readonly List<ZapStack> _stacks;
+    readonly RmsNorm _outNorm;
+    public int D0 { get; }
+    public int EncDim { get; }
+    readonly int _dsMax;
+    readonly int _outDs;
+
+    ZapEncoder(ZapEmbed embed, List<ZapStack> stacks, RmsNorm outNorm, int d0, int encDim, int dsMax, int outDs)
+    {
+        _embed = embed;
+        _stacks = stacks;
+        _outNorm = outNorm;
+        D0 = d0;
+        EncDim = encDim;
+        _dsMax = dsMax;
+        _outDs = outDs;
+    }
+
+    public static ZapEncoder Load(TzfArchive w)
+    {
+        int ns = w.C("n_stacks", 1, 16);
+        int d0 = w.C("encoder_dim.0", 4, 4096);
+        int outDs = w.Config.ContainsKey("output_downsampling_factor")
+            ? w.C("output_downsampling_factor", 1, 16)
+            : 2;
+        int encDim = checked(d0 * outDs);
+
+        var stacks = new List<ZapStack>(ns);
+        int dsMax = 1;
+        for (int s = 0; s < ns; s++)
+        {
+            int dim = w.C($"encoder_dim.{s}", 4, 4096);
+            int nl = w.C($"num_encoder_layers.{s}", 1, 64);
+            int ds = w.C($"downsampling_factor.{s}", 1, 64);
+            int heads = w.C($"num_heads.{s}", 1, 64);
+            int qd = w.C($"query_head_dim.{s}", 1, 1024);
+            int vd = w.C($"value_head_dim.{s}", 1, 1024);
+            int pd = w.C($"pos_head_dim.{s}", 1, 1024);
+            int kernel = w.C($"cnn_module_kernel.{s}", 0, 255);
+            dsMax = Math.Max(dsMax, ds);
+
+            string bas = $"encoder.encoders.{s}";
+            int fullDim = checked(d0 * ds);
+            Linear proj;
+            Linear projT;
+            if (w.TryTakeQuant(bas + ".proj.weight", out QuantMatrix qproj, out int[] pdShape))
+            {
+                if (pdShape[0] != dim || TensorUtil.Product(pdShape, 1) != fullDim)
+                    throw new TzfException($"zap proj shape mismatch stack {s}");
+                proj = new Linear(qproj, null);
+                float[] pw = qproj.Materialize();
+                float[] pwt = TensorUtil.Transpose(pw, dim, fullDim);
+                projT = new Linear(pwt, fullDim, dim, null);
+            }
+            else
+            {
+                float[] pw = w.Take(bas + ".proj.weight", out int[] shape);
+                if (shape[0] != dim || TensorUtil.Product(shape, 1) != fullDim)
+                    throw new TzfException($"zap proj shape mismatch stack {s}");
+                float[] pwt = TensorUtil.Transpose(pw, dim, fullDim);
+                proj = new Linear(pw, dim, fullDim, null);
+                projT = new Linear(pwt, fullDim, dim, null);
+            }
+
+            float inputScale = w.Scalar(bas + ".input_scale");
+            if (!float.IsFinite(inputScale)) throw new TzfException("input_scale");
+            float[] residualScales = w.Vec(bas + ".residual_scales", nl + 1);
+
+            var layers = new List<ZapLayer>(nl);
+            for (int l = 0; l < nl; l++)
+            {
+                string p = $"{bas}.layers.{l}";
+                ZapFfn ff1 = ZapFfn.Load(w, p + ".feed_forward1", dim);
+                ZapAttn attn = ZapAttn.Load(w, p + ".self_attn", dim, heads, qd, pd, vd);
+                ZapConv? conv = null;
+                ZapFfn? ff2 = null;
+                if (kernel > 0)
+                {
+                    conv = ZapConv.Load(w, p + ".conv_module", dim, kernel);
+                    ff2 = ZapFfn.Load(w, p + ".feed_forward2", dim);
+                }
+                CausalSeqNorm norm = CausalSeqNorm.Load(w, p + ".norm");
+                layers.Add(new ZapLayer(ff1, attn, conv, ff2, norm));
+            }
+
+            stacks.Add(new ZapStack(ds, dim, proj, projT, inputScale, residualScales, layers));
+        }
+
+        if (dsMax % outDs != 0) throw new TzfException("ds_max not divisible by out_ds");
+        RmsNorm outNorm = RmsNorm.Load(w, "encoder.out_norm");
+        ZapEmbed embed = ZapEmbed.Load(w, d0);
+        return new ZapEncoder(embed, stacks, outNorm, d0, encDim, dsMax, outDs);
+    }
+
+    /// <summary>
+    /// Encode fbank (t x 80) -> (t_out x enc_dim).
+    /// chunkSize==0 full context; chunkSize&gt;0 causal chunked streaming with leftFrames.
+    /// </summary>
+
+    public (float[] Enc, int T) Encode(ReadOnlySpan<float> feats, int t, ReadOnlySpan<float> langVec, int chunkSize, int leftFrames)
+    {
+        if (t < 7 || feats.Length < t * 80 || langVec.Length != D0)
+            return (Array.Empty<float>(), 0);
+
+        var (e, tc) = _embed.Forward(feats, t);
+        if (tc == 0) return (Array.Empty<float>(), 0);
+
+        for (int i = 0; i < tc; i++)
+            for (int c = 0; c < D0; c++)
+                e[i * D0 + c] += langVec[c];
+
+        int tPad = ((tc + _dsMax - 1) / _dsMax) * _dsMax;
+        if (tPad > tc)
+        {
+            Array.Resize(ref e, tPad * D0);
+            for (int i = tc; i < tPad; i++)
+                Array.Copy(e, (tc - 1) * D0, e, i * D0, D0);
+        }
+
+        int leftChunks = chunkSize > 0 ? leftFrames / chunkSize : 0;
+        foreach (ZapStack st in _stacks)
+            st.Forward(e, tPad, D0, chunkSize, leftChunks);
+
+        int tOut = (tc + _outDs - 1) / _outDs;
+        if (e.Length > tOut * EncDim)
+            Array.Resize(ref e, tOut * EncDim);
+        _outNorm.Apply(e, EncDim);
+        return (e, tOut);
+    }
+}
+
+sealed class RmsNorm
+{
+    readonly float _scale;
+    readonly float _eps2;
+
+    RmsNorm(float scale, float eps2) { _scale = scale; _eps2 = eps2; }
+
+    public static RmsNorm Load(TzfArchive w, string key)
+    {
+        float scale = w.Scalar(key + ".scale");
+        float eps = w.Scalar(key + ".eps");
+        if (!float.IsFinite(scale) || !float.IsFinite(eps)) throw new TzfException(key);
+        return new RmsNorm(scale, MathF.Max(eps * eps, 1e-12f));
+    }
+
+    public void Apply(Span<float> x, int d)
+    {
+        float invD = 1f / d;
+        for (int i = 0; i < x.Length; i += d)
+        {
+            Span<float> row = x.Slice(i, d);
+            float s = 0;
+            for (int c = 0; c < d; c++) s += row[c] * row[c];
+            float mult = _scale / MathF.Sqrt(s * invD + _eps2);
+            for (int c = 0; c < d; c++) row[c] *= mult;
+        }
+    }
+}
+
+sealed class CausalSeqNorm
+{
+    readonly float _scale, _offset, _ballastFrames, _ballastSum;
+
+    CausalSeqNorm(float scale, float offset, float ballastFrames, float ballastSum)
+    {
+        _scale = scale; _offset = offset; _ballastFrames = ballastFrames; _ballastSum = ballastSum;
+    }
+
+    public static CausalSeqNorm Load(TzfArchive w, string key)
+    {
+        float scale = w.Scalar(key + ".scale");
+        float offset = w.Scalar(key + ".offset");
+        float ballastRms = w.Scalar(key + ".ballast_rms");
+        float bfRaw = w.Scalar(key + ".ballast_frames");
+        if (!float.IsFinite(scale) || !float.IsFinite(offset) || !float.IsFinite(ballastRms) || !float.IsFinite(bfRaw))
+            throw new TzfException(key);
+        float ballastFrames = 100f * MathF.Abs(bfRaw);
+        float ballastSum = ballastFrames * ballastRms * ballastRms;
+        return new CausalSeqNorm(scale, offset, ballastFrames, ballastSum);
+    }
+
+    public void Apply(Span<float> x, int d)
+    {
+        float invD = 1f / d;
+        float run = _ballastSum;
+        int t = x.Length / d;
+        for (int ti = 0; ti < t; ti++)
+        {
+            Span<float> row = x.Slice(ti * d, d);
+            float s = 0;
+            for (int c = 0; c < d; c++) s += row[c] * row[c];
+            run += s * invD;
+            float len = _ballastFrames + (ti + 1);
+            float mult = _scale * MathF.Sqrt(len / MathF.Max(run, 1e-12f)) + _offset;
+            for (int c = 0; c < d; c++) row[c] *= mult;
+        }
+    }
+}
+
+sealed class ZapEmbed
+{
+    const int Fw = 19, C3 = 128;
+    readonly Linear _c0, _c1, _c2, _pw1, _pw2, _out;
+    readonly float[] _dwW, _dwB;
+
+    ZapEmbed(Linear c0, Linear c1, Linear c2, float[] dwW, float[] dwB, Linear pw1, Linear pw2, Linear output)
+    {
+        _c0 = c0; _c1 = c1; _c2 = c2; _dwW = dwW; _dwB = dwB; _pw1 = pw1; _pw2 = pw2; _out = output;
+    }
+
+    public static ZapEmbed Load(TzfArchive w, int d0)
+    {
+        int ok = Fw * C3;
+        Linear output;
+        if (w.TryTakeQuant("encoder_embed.out.weight", out QuantMatrix qout, out int[] od))
+        {
+            if (od[0] != d0 || TensorUtil.Product(od, 1) != ok)
+                throw new TzfException("encoder_embed.out.weight shape");
+            // perm: p -> (p % C3) * Fw + p / C3  (same as Zipformer)
+            QuantMatrix permuted = qout.PermuteColumns(p => (p % C3) * Fw + p / C3);
+            output = new Linear(permuted, w.Vec("encoder_embed.out.bias", d0));
+        }
+        else
+        {
+            float[] ow = w.Take("encoder_embed.out.weight", out int[] shape);
+            if (shape[0] != d0 || TensorUtil.Product(shape, 1) != ok)
+                throw new TzfException("encoder_embed.out.weight shape");
+            float[] perm = new float[d0 * ok];
+            for (int i = 0; i < d0 * ok; i++)
+            {
+                int p = i % ok;
+                int j = i / ok;
+                int src = (p % C3) * Fw + p / C3;
+                perm[i] = ow[j * ok + src];
+            }
+            output = new Linear(perm, d0, ok, w.Vec("encoder_embed.out.bias", d0));
+        }
+
+        var pw1 = TensorUtil.Linear(w, "encoder_embed.convnext.pointwise_conv1", true, null, C3);
+        return new ZapEmbed(
+            TensorUtil.ConvLinear(w, "encoder_embed.conv.0", 16, 1),
+            TensorUtil.ConvLinear(w, "encoder_embed.conv.3", 64, 16),
+            TensorUtil.ConvLinear(w, "encoder_embed.conv.5", C3, 64),
+            TensorUtil.Transpose(w.Vec("encoder_embed.convnext.depthwise_conv.weight", C3 * 49), C3, 49),
+            w.Vec("encoder_embed.convnext.depthwise_conv.bias", C3),
+            pw1,
+            TensorUtil.Linear(w, "encoder_embed.convnext.pointwise_conv2", true, C3, pw1.N),
+            output);
+    }
+
+    public (float[] X, int T) Forward(ReadOnlySpan<float> feats, int t)
+    {
+        var (x0, t0, f0) = Conv3Swash(feats, t, 80, _c0, cin: 1, st: 1, sf: 1, pf: 1, pad: 0);
+        var (x1, t1, f1) = Conv3Swash(x0, t0, f0, _c1, cin: 16, st: 2, sf: 2, pf: 0, pad: 0);
+        // ConvNeXt uses symmetric padding (3,3) in time and freq
+        var (rows, tc, _) = Conv3Swash(x1, t1, f1, _c2, cin: 64, st: 1, sf: 2, pf: 0, pad: 3);
+
+        int row = Fw * C3;
+        float[] z = new float[tc * row];
+        for (int i = 0; i < tc; i++)
+        {
+            float[] y = new float[row];
+            for (int f = 0; f < Fw; f++)
+            {
+                Span<float> a = y.AsSpan(f * C3, C3);
+                _dwB.AsSpan().CopyTo(a);
+                int f0b = 3 - Math.Min(3, f);
+                int f1b = Math.Min(7, Fw + 3 - f);
+                for (int dt = 0; dt < 7; dt++)
+                {
+                    for (int df = f0b; df < f1b; df++)
+                    {
+                        int ff = f + df - 3;
+                        ReadOnlySpan<float> ww = _dwW.AsSpan((dt * 7 + df) * C3, C3);
+                        ReadOnlySpan<float> xx = rows.AsSpan((i + dt) * row + ff * C3, C3);
+                        for (int c = 0; c < C3; c++) a[c] += ww[c] * xx[c];
+                    }
+                }
+            }
+            float[] h = _pw1.Apply(y, Fw);
+            Acts.Swash(h);
+            float[] zb = _pw2.Apply(h, Fw);
+            ReadOnlySpan<float> skip = rows.AsSpan((3 + i) * row, row);
+            for (int c = 0; c < row; c++) zb[c] += skip[c];
+            zb.AsSpan().CopyTo(z.AsSpan(i * row, row));
+        }
+
+        float[] output = _out.Apply(z, tc);
+        for (int i = 0; i < output.Length; i++) output[i] *= 0.15f;
+        return (output, tc);
+    }
+
+    static (float[] Y, int To, int Fo) Conv3Swash(ReadOnlySpan<float> x, int t, int f, Linear lin, int cin, int st, int sf, int pf, int pad)
+    {
+        int to = (t - 3) / st + 1;
+        int fo = (f + 2 * pf - 3) / sf + 1;
+        int n = lin.N;
+        float[] y = new float[(to + 2 * pad) * fo * n];
+        float[] col = new float[to * fo * 9 * cin];
+        for (int i = 0; i < to; i++)
+        {
+            for (int j = 0; j < fo; j++)
+            {
+                Span<float> row = col.AsSpan(((i * fo + j) * 9) * cin, 9 * cin);
+                for (int a = 0; a < 3; a++)
+                {
+                    for (int b = 0; b < 3; b++)
+                    {
+                        int tt = i * st + a;
+                        int ff = j * sf + b - pf;
+                        Span<float> d = row.Slice((a * 3 + b) * cin, cin);
+                        if (ff >= 0 && ff < f)
+                        {
+                            int s0 = (tt * f + ff) * cin;
+                            x.Slice(s0, cin).CopyTo(d);
+                        }
+                        else d.Clear();
+                    }
+                }
+            }
+        }
+        float[] yb = lin.Apply(col, to * fo);
+        Acts.Swash(yb);
+        yb.AsSpan().CopyTo(y.AsSpan(pad * fo * n, to * fo * n));
+        return (y, to, fo);
+    }
+}
+
+sealed class ZapFfn
+{
+    readonly Linear _in, _out;
+    ZapFfn(Linear inp, Linear output) { _in = inp; _out = output; }
+
+    public static ZapFfn Load(TzfArchive w, string p, int dim)
+    {
+        Linear inp = TensorUtil.Linear(w, p + ".in_proj", true, null, dim);
+        Linear output = TensorUtil.Linear(w, p + ".out_proj", true, dim, inp.N);
+        return new ZapFfn(inp, output);
+    }
+
+    public float[] Forward(ReadOnlySpan<float> x, int t)
+    {
+        float[] h = _in.Apply(x, t);
+        Acts.Silu(h);
+        return _out.Apply(h, t);
+    }
+}
+
+sealed class ZapConv
+{
+    readonly Linear _inProj, _outProj;
+    readonly float[] _dwW, _wmW;
+    readonly int _dim, _kernel;
+
+    ZapConv(Linear inProj, float[] dwW, float[] wmW, Linear outProj, int dim, int kernel)
+    {
+        _inProj = inProj; _dwW = dwW; _wmW = wmW; _outProj = outProj; _dim = dim; _kernel = kernel;
+    }
+
+    public static ZapConv Load(TzfArchive w, string p, int dim, int kernel)
+    {
+        return new ZapConv(
+            TensorUtil.Linear(w, p + ".in_proj", true, 2 * dim, dim),
+            TensorUtil.Transpose(w.Vec(p + ".depthwise_conv.weight", dim * kernel), dim, kernel),
+            w.Vec(p + ".weighted_mean.weights", dim),
+            TensorUtil.Linear(w, p + ".out_proj", true, dim, dim),
+            dim, kernel);
+    }
+
+    public float[] Forward(ReadOnlySpan<float> x, int t)
+    {
+        int d = _dim, k = _kernel, leftPad = k - 1;
+        float[] xs = x.ToArray();
+        for (int i = 0; i < xs.Length; i++) xs[i] *= 3f;
+        float[] xy = _inProj.Apply(xs, t);
+        float[] xPart = new float[t * d];
+        float[] yGate = new float[t * d];
+        for (int i = 0; i < t; i++)
+        {
+            Array.Copy(xy, i * 2 * d, xPart, i * d, d);
+            Array.Copy(xy, i * 2 * d + d, yGate, i * d, d);
+        }
+        Acts.SigmoidInPlace(yGate);
+
+        float[] h = new float[t * d];
+        float[] cumsum = new float[d];
+        for (int i = 0; i < t; i++)
+        {
+            for (int c = 0; c < d; c++) cumsum[c] += xPart[i * d + c];
+            float invN = 1f / (i + 1);
+            Span<float> dst = h.AsSpan(i * d, d);
+            dst.Clear();
+            int j0 = Math.Max(0, leftPad - i);
+            for (int j = j0; j < k; j++)
+            {
+                int ti = i + j - leftPad;
+                ReadOnlySpan<float> ww = _dwW.AsSpan(j * d, d);
+                ReadOnlySpan<float> xx = xPart.AsSpan(ti * d, d);
+                for (int c = 0; c < d; c++) dst[c] += ww[c] * xx[c];
+            }
+            for (int c = 0; c < d; c++)
+                dst[c] = (dst[c] + cumsum[c] * invN * _wmW[c]) * yGate[i * d + c];
+        }
+        Acts.Silu(h);
+        return _outProj.Apply(h, t);
+    }
+}
+
+sealed class ZapAttn
+{
+    const int NumFreqs = 64;
+    readonly RmsNorm _inNorm;
+    readonly Linear _qkp, _vg, _out;
+    readonly float[] _relW, _wmW;
+    readonly int _heads, _qd, _pd, _vd;
+
+    ZapAttn(RmsNorm inNorm, Linear qkp, float[] relW, Linear vg, float[] wmW, Linear output, int heads, int qd, int pd, int vd)
+    {
+        _inNorm = inNorm; _qkp = qkp; _relW = relW; _vg = vg; _wmW = wmW; _out = output;
+        _heads = heads; _qd = qd; _pd = pd; _vd = vd;
+    }
+
+    public static ZapAttn Load(TzfArchive w, string p, int dim, int heads, int qd, int pd, int vd)
+    {
+        int nf2 = 2 * NumFreqs;
+        return new ZapAttn(
+            RmsNorm.Load(w, p + ".in_norm"),
+            TensorUtil.Linear(w, p + ".qkp_in_proj", true, heads * (2 * qd + pd), dim),
+            w.Vec(p + ".rel_pos.weight", heads * pd * nf2),
+            TensorUtil.Linear(w, p + ".vg_in_proj", true, 3 * heads * vd, dim),
+            w.Vec(p + ".weighted_mean.weights", heads * vd),
+            TensorUtil.Linear(w, p + ".out_proj", true, dim, heads * vd),
+            heads, qd, pd, vd);
+    }
+
+    public float[] Forward(ReadOnlySpan<float> xQkp, ReadOnlySpan<float> xVg, int t, int dim, float[] basis, int chunkS, int leftChunks)
+    {
+        int h = _heads, qd = _qd, pd = _pd, vd = _vd;
+        int qdim = h * qd;
+        int vdim = h * vd;
+        int qkpDim = 2 * qdim + h * pd;
+        int nLags = 2 * t - 1;
+        int nf2 = 2 * NumFreqs;
+
+        float[] xq = xQkp.ToArray();
+        _inNorm.Apply(xq, dim);
+        float[] qkp = _qkp.Apply(xq, t);
+
+        // rel_w (h*pd x nf2) @ basis^T => (h*pd x n_lags); basis is n_lags x nf2 row-major
+        float[] rwb = new float[h * pd * nLags];
+        Gemm.MultiplyAT(_relW, basis, rwb, h * pd, nf2, nLags, null);
+
+        float[] vg = _vg.Apply(xVg, t);
+        float[] vAll = new float[t * vdim];
+        float[] gIn = new float[t * vdim];
+        float[] gOut = new float[t * vdim];
+        for (int i = 0; i < t; i++)
+        {
+            Array.Copy(vg, i * 3 * vdim, vAll, i * vdim, vdim);
+            Array.Copy(vg, i * 3 * vdim + vdim, gIn, i * vdim, vdim);
+            Array.Copy(vg, i * 3 * vdim + 2 * vdim, gOut, i * vdim, vdim);
+        }
+        Acts.SigmoidInPlace(gIn);
+        Acts.SigmoidInPlace(gOut);
+        for (int i = 0; i < vAll.Length; i++) vAll[i] *= gIn[i];
+
+        float[] wm = new float[t * vdim];
+        float[] cumsum = new float[vdim];
+        for (int i = 0; i < t; i++)
+        {
+            float invN = 1f / (i + 1);
+            for (int c = 0; c < vdim; c++)
+            {
+                cumsum[c] += vAll[i * vdim + c];
+                wm[i * vdim + c] = cumsum[c] * invN * _wmW[c];
+            }
+        }
+
+        float kScale = 1f / MathF.Sqrt(qd);
+        float[] outV = new float[t * vdim];
+        float[] headOuts = new float[h * t * vd];
+
+        for (int hi = 0; hi < h; hi++)
+        {
+            float[] qh = new float[t * qd];
+            float[] ph = new float[t * pd];
+            for (int i = 0; i < t; i++)
+            {
+                int row = i * qkpDim;
+                for (int c = 0; c < qd; c++)
+                    qh[i * qd + c] = qkp[row + hi * qd + c] * kScale;
+                Array.Copy(qkp, row + 2 * qdim + hi * pd, ph, i * pd, pd);
+            }
+
+            // scores = qh @ kh^T ; K is in qkp at offset qdim + hi*qd
+            float[] scores = Acts.GemmAttnQk(qh, t, qkp, t, qd, qkpDim, qdim + hi * qd);
+
+            // pos_all = ph @ rwb_h ; rwb_h is (pd x n_lags) stored row-major in rwb
+            // MultiplyAT: C[t, n_lags] = ph[t, pd] * rwb_h[n_lags, pd]^T
+            // But rwb_h is stored as pd x n_lags row-major = rows of length n_lags.
+            // We need ph (t x pd) @ rwb_panel where rwb_panel is pd x n_lags.
+            // Equivalent: for each lag, score += ph · rwb_col(lag)
+            float[] posAll = new float[t * nLags];
+            int rwbOff = hi * pd * nLags;
+            // Build B as n_lags rows of pd: transpose of pd x n_lags
+            float[] rwbCols = new float[nLags * pd];
+            for (int r = 0; r < pd; r++)
+                for (int c = 0; c < nLags; c++)
+                    rwbCols[c * pd + r] = rwb[rwbOff + r * nLags + c];
+            Gemm.MultiplyAT(ph, rwbCols, posAll, t, pd, nLags, null);
+
+            for (int i = 0; i < t; i++)
+            {
+                Span<float> srow = scores.AsSpan(i * t, t);
+                int prow0 = i * nLags + (t - 1 - i);
+                int loJ = 0, hiJ = t;
+                if (chunkS > 0)
+                {
+                    int tc = i / chunkS;
+                    int loC = Math.Max(0, tc - leftChunks);
+                    loJ = loC * chunkS;
+                    hiJ = Math.Min((tc + 1) * chunkS, t);
+                }
+                if (loJ == 0 && hiJ == t)
+                {
+                    for (int j = 0; j < t; j++) srow[j] += posAll[prow0 + j];
+                }
+                else
+                {
+                    for (int j = 0; j < t; j++)
+                        srow[j] = (j < loJ || j >= hiJ) ? -1000f : srow[j] + posAll[prow0 + j];
+                }
+                Acts.SoftmaxInPlace(srow);
+            }
+
+            float[] oh = Acts.GemmAttnWv(scores, t, t, vAll, vd, vdim, hi * vd);
+            oh.AsSpan().CopyTo(headOuts.AsSpan(hi * t * vd, t * vd));
+        }
+
+        for (int hi = 0; hi < h; hi++)
+        {
+            ReadOnlySpan<float> oh = headOuts.AsSpan(hi * t * vd, t * vd);
+            for (int i = 0; i < t; i++)
+                oh.Slice(i * vd, vd).CopyTo(outV.AsSpan(i * vdim + hi * vd, vd));
+        }
+
+        for (int i = 0; i < t * vdim; i++)
+            outV[i] = (outV[i] + wm[i]) * gOut[i];
+        return _out.Apply(outV, t);
+    }
+}
+
+sealed class ZapLayer
+{
+    readonly ZapFfn _ff1;
+    readonly ZapAttn _attn;
+    readonly ZapConv? _conv;
+    readonly ZapFfn? _ff2;
+    readonly CausalSeqNorm _norm;
+
+    public ZapLayer(ZapFfn ff1, ZapAttn attn, ZapConv? conv, ZapFfn? ff2, CausalSeqNorm norm)
+    {
+        _ff1 = ff1; _attn = attn; _conv = conv; _ff2 = ff2; _norm = norm;
+    }
+
+    public void Forward(Span<float> src, int t, int dim, float[] basis, int chunkS, int leftChunks)
+    {
+        float[] srcOrig = src.ToArray();
+
+        float[] f1 = _ff1.Forward(src, t);
+        for (int i = 0; i < src.Length; i++) src[i] += f1[i];
+
+        float[] sa = _attn.Forward(srcOrig, src, t, dim, basis, chunkS, leftChunks);
+        for (int i = 0; i < src.Length; i++) src[i] += sa[i];
+
+        if (_conv is not null)
+        {
+            float[] cv = _conv.Forward(src, t);
+            for (int i = 0; i < src.Length; i++) src[i] += cv[i];
+            if (_ff2 is not null)
+            {
+                float[] f2 = _ff2.Forward(src, t);
+                for (int i = 0; i < src.Length; i++) src[i] += f2[i];
+            }
+        }
+
+        for (int i = 0; i < src.Length; i++)
+            src[i] = srcOrig[i] + 0.25f * (src[i] - srcOrig[i]);
+
+        _norm.Apply(src, dim);
+        for (int i = 0; i < src.Length; i++)
+            src[i] = Math.Clamp(src[i], -5f, 5f);
+    }
+}
+
+sealed class ZapStack
+{
+    const int NumFreqs = 64;
+    readonly int _ds, _dim;
+    readonly Linear _proj, _projT;
+    readonly float _inputScale;
+    readonly float[] _residualScales;
+    readonly List<ZapLayer> _layers;
+
+    public ZapStack(int ds, int dim, Linear proj, Linear projT, float inputScale, float[] residualScales, List<ZapLayer> layers)
+    {
+        _ds = ds; _dim = dim; _proj = proj; _projT = projT;
+        _inputScale = inputScale; _residualScales = residualScales; _layers = layers;
+    }
+
+    public void Forward(float[] xFull, int tPad, int d0, int chunkSize, int leftChunks)
+    {
+        int t = tPad / _ds;
+        int fullDim = d0 * _ds;
+        int dim = _dim;
+        int chunkS = chunkSize >= _ds ? chunkSize / _ds : 0;
+
+        // x_full (t_pad x d0) is already row-major (t x (ds * d0))
+        float[] src = _proj.Apply(xFull.AsSpan(0, t * fullDim), t);
+        float[] bypass = new float[t * dim];
+        float r0 = _residualScales[0];
+        for (int i = 0; i < t * dim; i++)
+        {
+            bypass[i] = r0 * src[i];
+            src[i] *= _inputScale;
+        }
+
+        float[] basis = AngularFreqBasis(t);
+        for (int l = 0; l < _layers.Count; l++)
+        {
+            _layers[l].Forward(src, t, dim, basis, chunkS, leftChunks);
+            float rl = _residualScales[l + 1];
+            for (int i = 0; i < bypass.Length; i++) bypass[i] += rl * src[i];
+        }
+
+        float[] delta = _projT.Apply(bypass, t);
+        for (int i = 0; i < t * fullDim; i++) xFull[i] += delta[i];
+    }
+
+    /// <summary>Triangular angular-frequency basis for lags -(t-1)..=(t-1): (2t-1) x (2*NumFreqs).</summary>
+    static float[] AngularFreqBasis(int t)
+    {
+        const double low = 0.001;
+        double lo = Math.Log(low);
+        double hi = Math.Log(1.0 + low);
+        double[] freqs = new double[NumFreqs];
+        for (int k = 1; k < NumFreqs; k++)
+        {
+            double a = lo + (hi - lo) * k / (NumFreqs - 1);
+            freqs[k] = Math.PI * (Math.Exp(a) - low);
+        }
+        double[] wl = new double[NumFreqs];
+        double[] wr = new double[NumFreqs];
+        double[] sf = new double[NumFreqs];
+        for (int k = 0; k < NumFreqs; k++)
+        {
+            wl[k] = k == 0 ? freqs[1] - freqs[0] : freqs[k] - freqs[k - 1];
+            wr[k] = k + 1 == NumFreqs ? freqs[NumFreqs - 1] - freqs[NumFreqs - 2] : freqs[k + 1] - freqs[k];
+            sf[k] = 0.5 * (wl[k] + wr[k]);
+        }
+
+        int nLags = 2 * t - 1;
+        int nf2 = 2 * NumFreqs;
+        float[] basis = new float[nLags * nf2];
+        int zeroIdx = t - 1;
+        for (int k = 0; k < NumFreqs; k++)
+            basis[zeroIdx * nf2 + k] = 1f;
+
+        for (int d = 1; d < t; d++)
+        {
+            double dt = d;
+            double t2 = dt * dt;
+            int posOff = (zeroIdx + d) * nf2;
+            int negOff = (zeroIdx - d) * nf2;
+            for (int k = 0; k < NumFreqs; k++)
+            {
+                double c = freqs[k];
+                double ang = c * dt;
+                double angR = (c - wr[k]) * dt;
+                double angL = (c + wl[k]) * dt;
+                double invSf = 1.0 / sf[k];
+                float re = (float)(((Math.Cos(ang) - Math.Cos(angR)) / (wr[k] * t2) + (Math.Cos(ang) - Math.Cos(angL)) / (wl[k] * t2)) * invSf);
+                float im = (float)(((Math.Sin(ang) - Math.Sin(angR)) / (wr[k] * t2) + (Math.Sin(ang) - Math.Sin(angL)) / (wl[k] * t2)) * invSf);
+                basis[posOff + k] = re;
+                basis[posOff + NumFreqs + k] = im;
+                basis[negOff + k] = re;
+                basis[negOff + NumFreqs + k] = -im;
+            }
+        }
+        return basis;
+    }
+}
