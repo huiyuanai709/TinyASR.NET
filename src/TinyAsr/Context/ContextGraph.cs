@@ -1,7 +1,7 @@
 namespace TinyAsr.Context;
 
 /// <summary>Shallow-fusion Aho-Corasick context biasing over BPE ids (tinyasr ContextGraph).</summary>
-public sealed class ContextGraph
+public sealed partial class ContextGraph
 {
     public const float DefaultScore = 1.3f;
     const int MaxPhrases = 32;
@@ -198,7 +198,7 @@ public sealed class ContextGraph
             return output.Count == 0 ? null : output.ToArray();
         }
 
-        uint[]? EncodeWord(string word)
+        internal uint[]? EncodeWord(string word)
         {
             if (word.Length == 0) return null;
             string s = "▁" + word;

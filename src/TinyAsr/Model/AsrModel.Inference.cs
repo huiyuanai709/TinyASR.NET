@@ -19,6 +19,7 @@ public sealed partial class AsrModel
     List<(Linear Out, uint[] Ids)> _joinerOut = null!;
     Linear? _dur;
     Lstm? _lstm;
+    EouHead? _eou;
     int _left, _chunk;
     readonly Fbank _fbank = new();
 
@@ -41,6 +42,46 @@ public sealed partial class AsrModel
         float[] feats = _fbank.Frames(audio, 0, nFeat);
         var (enc, te) = EncodeFull(feats, nFeat, lang);
         return Search(enc, te, lang, beam, ctx);
+    }
+
+
+    public bool HasEouHead => _eou is not null;
+
+    /// <summary>Greedy tokens plus optional end-of-turn probability (None when pack has no eou_head).</summary>
+    public (List<AsrToken> Tokens, float? Eou) FullHead(float[] audio, int lang)
+    {
+        int nFeat = Fbank.NumFrames(audio.Length);
+        if (nFeat <= 0) return ([], null);
+        float[] feats = _fbank.Frames(audio, 0, nFeat);
+        var (enc, te) = EncodeFull(feats, nFeat, lang);
+        return HeadOn(enc, te, lang);
+    }
+
+    public float? EouProb(float[] turnAudio, int lang) => FullHead(turnAudio, lang).Eou;
+
+    (List<AsrToken> Tokens, float? Eou) HeadOn(float[] enc, int te, int lang)
+    {
+        if (te == 0) return ([], null);
+        int d = _stacks.Max(s => s.Dim);
+        if (d == 0 || enc.Length < te * d) return ([], null);
+        var dec = new DecodingState(this, lang);
+        List<AsrToken> toks = Greedy(enc, te, lang, dec, 0);
+        if (_eou is null) return (toks, null);
+        int n = Math.Min(te, EouHead.HeadK);
+        float[] last = new float[EouHead.HeadK * d];
+        Array.Copy(enc, (te - n) * d, last, (EouHead.HeadK - n) * d, n * d);
+        var ids = toks.Where(t => t.Id != 12).Select(t => t.Id).ToList();
+        var ctx = Enumerable.Repeat(0u, _context).Concat(ids).ToList();
+        float[] y = DecoderY(ctx);
+        if (_lstm is not null)
+        {
+            float[] hs = new float[_lstm.Hidden], cs = new float[_lstm.Hidden];
+            _lstm.Step(EmbRow(0), hs, cs);
+            foreach (uint id in ids) _lstm.Step(EmbRow(id), hs, cs);
+            float[] p = _lstm.Proj.Apply(hs, 1);
+            for (int i = 0; i < y.Length; i++) y[i] += _lstm.Gate * p[i];
+        }
+        return (toks, _eou.Prob(last, n, y));
     }
 
     List<AsrToken> Search(float[] enc, int te, int lang, int beam, ContextGraph? ctx = null)
@@ -461,6 +502,12 @@ public sealed partial class AsrModel
                         nhy.LogP = score;
                         if (id != 0)
                         {
+                            if (ctx is not null)
+                            {
+                                var (ns, dlt) = ctx.Step(nhy.Ctx, id);
+                                nhy.Ctx = ns;
+                                nhy.LogP += dlt;
+                            }
                             nhy.Toks.Add(new AsrToken { Id = id, Frame = (uint)i, LogP = lt[k] });
                             nhy.Pending = true;
                         }

@@ -17,14 +17,14 @@ Implemented for **Zipformer** TZF3–TZF7 packs (the common multilingual / Chine
 - Greedy and modified beam search (default beam=4) for RNN-T and TDT
 - Silero VAD (v5/v6 16 kHz) via a minimal ONNX weight reader
 - `AsrSession`: stream first-pass partials + full-context commit on pause/finish
+- Context biasing: `FromPhrases`, `FromSources` / `ExtractPhrases`, RNN-T and **TDT token deltas**
+- Optional **end-of-turn head** (`eou_head.*`; present on `en-es-it-pt`, absent on `zh`)
+- Managed **tinylid** (TLID v1) and **tinypar** (TPAR4)
 - CLI: one-shot transcription and `--session` live mode
 
 Not in this build yet:
 
-- Managed **tinylid** (TLID v1): Whisper-tiny encoder LID; Fast/Exact; `Detect` / `Restrict` with sister languages
-- Zapformer (`arch=zapformer` / `arch=1`) packs — none of the currently shipped packs use it
-- End-of-turn head
-- tinypar managed port (upstream `tinypar.tpar.gz` available; not ported yet)
+- Zapformer (`arch=zapformer` / `arch=1`) packs — **none of the currently shipped packs use it** (checked `en-es-it-pt` / `zh` metas: no `arch`, no zap tensors)
 
 ## Models
 

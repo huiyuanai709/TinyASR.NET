@@ -175,6 +175,7 @@ public sealed partial class AsrModel
         model._joinerOut = joinerOut;
         model._dur = dur;
         model._lstm = lstm;
+        model._eou = EouHead.TryLoad(w, encDim, decDim);
         return model;
     }
 

@@ -1,6 +1,7 @@
 using System.Text;
 using TinyAsr.Audio;
 using TinyAsr.Context;
+using TinyAsr.Par;
 
 namespace TinyAsr.Model;
 
@@ -44,6 +45,21 @@ public sealed partial class AsrModel
         int li = ResolveLang(lang);
         return ContextGraph.FromPhrases(Pieces, _joinerOut[li].Ids, phrases, score);
     }
+
+    public ContextGraph? BuildContextFromSources(string lang, IEnumerable<(string Text, float Weight)> sources, float score = ContextGraph.DefaultScore)
+    {
+        int li = ResolveLang(lang);
+        return ContextGraph.FromSources(Pieces, _joinerOut[li].Ids, sources, score);
+    }
+
+    public static TinyPar? TryLoadParagraphModel(string path)
+    {
+        try { return TinyPar.Load(path); }
+        catch { return null; }
+    }
+
+    public string FormatParagraphs(TinyPar para, IEnumerable<IEnumerable<AsrWord>> pieces, string lang)
+        => string.Concat(para.FormatAll(pieces, lang).Select(w => w.Text));
 
     public string Transcribe(float[] audio, string lang = "", int beam = DefaultBeam, ContextGraph? ctx = null)
     {

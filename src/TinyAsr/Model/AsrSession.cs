@@ -7,11 +7,14 @@ public sealed class AsrWord
     public required string Text { get; init; }
     public float Start { get; init; }
     public float End { get; init; }
+    /// <summary>When true, do not insert a space before this word (BPE join / break markers).</summary>
+    public bool Join { get; init; }
 }
 
 public abstract record AsrEvent;
 public sealed record CommitEvent(IReadOnlyList<AsrWord> Words) : AsrEvent;
 public sealed record PartialEvent(IReadOnlyList<AsrWord> Open, IReadOnlyList<AsrWord> Tail) : AsrEvent;
+public sealed record EouEvent(float At, float Prob) : AsrEvent;
 
 /// <summary>
 /// Live session matching tinyasr: streaming first-pass partials + periodic full-context
@@ -161,10 +164,25 @@ public sealed class AsrSession
 
         if (commit && words.Count > 0)
         {
+            int turn0 = _open0;
             _open0 = frames;
             _open.Clear();
             _lastPartial = "";
             events.Add(new CommitEvent(words));
+            if (_model.HasEouHead)
+            {
+                int eouWin = 30 * Sr;
+                int fromSamp = Math.Max(turn0 * Fr, Math.Max(0, _audio.Count - eouWin));
+                int len = _audio.Count - fromSamp;
+                if (len > Fr)
+                {
+                    float[] turn = new float[len];
+                    for (int i = 0; i < len; i++) turn[i] = _audio[fromSamp + i];
+                    float? p = _model.EouProb(turn, _lang);
+                    if (p is float ep)
+                        events.Add(new EouEvent(_audio.Count / (float)Sr, ep));
+                }
+            }
             events.Add(new PartialEvent([], []));
         }
         else
