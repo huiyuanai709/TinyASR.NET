@@ -6,5 +6,6 @@ artifacts/
 models/*.tzf
 models/*.tzf.gz
 models/*.onnx
+models/*.onnx.gz
 models/*.meta.json
 !models/.gitkeep

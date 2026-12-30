@@ -6,28 +6,54 @@ public static class TensorUtil
 {
     public static Linear Linear(TzfArchive w, string key, bool bias, int? n, int k)
     {
-        float[] weight = w.Take(key + ".weight", out int[] shape);
-        int rows = shape[0];
-        int cols = 1;
-        for (int i = 1; i < shape.Length; i++) cols *= shape[i];
-        if (rows == 0 || (n is int nn && nn != rows) || cols != k)
+        string wname = key + ".weight";
+        if (w.TryTakeQuant(wname, out QuantMatrix quant, out int[] qshape))
         {
-            throw new TzfException($"linear '{key}' shape mismatch: got [{string.Join(',', shape)}] want n={n} k={k}");
+            int rows = qshape[0];
+            int cols = Product(qshape, 1);
+            if (rows == 0 || (n is int nn && nn != rows) || cols != k || quant.K != k)
+                throw new TzfException($"quant linear '{key}' shape mismatch");
+            float[]? qb = bias ? w.Vec(key + ".bias", quant.N) : null;
+            return new Linear(quant, qb);
         }
-        float[]? b = bias ? w.Vec(key + ".bias", rows) : null;
-        return new Linear(weight, rows, k, b);
+
+        float[] weight = w.Take(wname, out int[] shape);
+        int rows2 = shape[0];
+        int cols2 = Product(shape, 1);
+        if (rows2 == 0 || (n is int n2 && n2 != rows2) || cols2 != k)
+            throw new TzfException($"linear '{key}' shape mismatch: got [{string.Join(',', shape)}] want n={n} k={k}");
+        float[]? b = bias ? w.Vec(key + ".bias", rows2) : null;
+        return new Linear(weight, rows2, k, b);
     }
 
-    /// <summary>3x3 conv as im2col Linear with tap-major column order.</summary>
     public static Linear ConvLinear(TzfArchive w, string key, int cout, int cin)
     {
         int kk = 9 * cin;
-        float[] weight = w.Take(key + ".weight", out int[] shape);
-        if (shape[0] != cout || Product(shape, 1) != kk)
-        {
-            throw new TzfException($"conv '{key}' shape mismatch");
-        }
         float[]? b = w.Vec(key + ".bias", cout);
+        string wname = key + ".weight";
+
+        if (w.TryTakeQuant(wname, out QuantMatrix quant, out int[] qshape))
+        {
+            if (qshape[0] != cout || Product(qshape, 1) != kk || quant.Group != kk)
+            {
+                float[] densed = quant.Materialize();
+                float[] permQ = new float[cout * kk];
+                for (int i = 0; i < cout * kk; i++)
+                {
+                    int p = i % kk;
+                    int j = i / kk;
+                    int src = (p % cin) * 9 + p / cin;
+                    permQ[i] = densed[j * kk + src];
+                }
+                return new Linear(permQ, cout, kk, b);
+            }
+            QuantMatrix permuted = quant.PermuteColumns(p => (p % cin) * 9 + p / cin);
+            return new Linear(permuted, b);
+        }
+
+        float[] weight = w.Take(wname, out int[] shape);
+        if (shape[0] != cout || Product(shape, 1) != kk)
+            throw new TzfException($"conv '{key}' shape mismatch");
         float[] perm = new float[cout * kk];
         for (int i = 0; i < cout * kk; i++)
         {

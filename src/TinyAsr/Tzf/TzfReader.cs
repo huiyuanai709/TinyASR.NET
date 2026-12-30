@@ -1,24 +1,96 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
+using TinyAsr.Kernels;
 
 namespace TinyAsr.Tzf;
 
-/// <summary>TZF1–TZF7 model archive reader. Integer weights are dequantized to float32 at load for correctness.</summary>
+public abstract class TensorStorage
+{
+    public abstract float[] AsFloat32(int[] shape);
+}
+
+public sealed class FloatTensor : TensorStorage
+{
+    public float[] Values { get; }
+    public FloatTensor(float[] values) => Values = values;
+    public override float[] AsFloat32(int[] shape) => Values;
+}
+
+public sealed class IntTensor : TensorStorage
+{
+    public byte Bits { get; }
+    public int Group { get; }
+    public int RowStride { get; }
+    public byte[] Raw { get; }
+    public float[] Scales { get; }
+    public byte ScaleType { get; }
+
+    public IntTensor(byte bits, int group, int rowStride, byte[] raw, float[] scales, byte scaleType)
+    {
+        Bits = bits;
+        Group = group;
+        RowStride = rowStride;
+        Raw = raw;
+        Scales = scales;
+        ScaleType = scaleType;
+    }
+
+    public override float[] AsFloat32(int[] shape)
+    {
+        int rows = shape[0];
+        int cols = 1;
+        for (int i = 1; i < shape.Length; i++) cols *= shape[i];
+        float[] values = new float[rows * cols];
+        int ngFile = RowStride / Group;
+        for (int r = 0; r < rows; r++)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                int idx = r * RowStride + c;
+                sbyte code;
+                if (Bits == 8) code = unchecked((sbyte)Raw[idx]);
+                else
+                {
+                    byte b = Raw[idx / 2];
+                    int nib = (idx % 2 == 0) ? (b & 15) : (b >> 4);
+                    code = (sbyte)(nib - 8);
+                }
+                values[r * cols + c] = code * Scales[r * ngFile + c / Group];
+            }
+        }
+        return values;
+    }
+
+    public bool TryAsQuant(int[] shape, out QuantMatrix? quant)
+    {
+        quant = null;
+        int rows = shape[0];
+        int cols = 1;
+        for (int i = 1; i < shape.Length; i++) cols *= shape[i];
+        // Match tinyasr: keep integer Linear when groups tile the row in steps of 16.
+        if (RowStride != cols || Group <= 0 || cols % Group != 0 || Group % 16 != 0)
+            return false;
+        quant = QuantMatrix.FromTzf(rows, cols, RowStride, Bits, Group, Raw, Scales);
+        return true;
+    }
+}
+
+/// <summary>TZF1–TZF7 model archive reader. Integer tensors stay packed until requested as float or QuantMatrix.</summary>
 public sealed class TzfArchive
 {
     public string Magic { get; }
     public IReadOnlyDictionary<string, int> Config { get; }
     public IReadOnlyDictionary<string, string> Text { get; }
     public IReadOnlyList<string> Pieces { get; }
-    readonly Dictionary<string, float[]> _tensors;
+    readonly Dictionary<string, TensorStorage> _tensors;
     readonly Dictionary<string, int[]> _shapes;
 
     TzfArchive(
         string magic,
         Dictionary<string, int> cfg,
         Dictionary<string, string> text,
-        Dictionary<string, float[]> tensors,
+        Dictionary<string, TensorStorage> tensors,
         Dictionary<string, int[]> shapes,
         List<string> pieces)
     {
@@ -53,29 +125,21 @@ public sealed class TzfArchive
         bool v2 = magic is "TZF2" or "TZF3" or "TZF4" or "TZF5" or "TZF6" or "TZF7";
         bool v3 = magic is "TZF3" or "TZF4" or "TZF5" or "TZF6" or "TZF7";
         if (magic is not ("TZF1" or "TZF2" or "TZF3" or "TZF4" or "TZF5" or "TZF6" or "TZF7"))
-        {
             throw new TzfException("not a tinyasr model file (TZF1–TZF7)");
-        }
 
         int nCfg = r.U32();
         var cfg = new Dictionary<string, int>(nCfg, StringComparer.Ordinal);
-        for (int i = 0; i < nCfg; i++)
-        {
-            cfg[r.Str()] = r.I32();
-        }
+        for (int i = 0; i < nCfg; i++) cfg[r.Str()] = r.I32();
 
         var text = new Dictionary<string, string>(StringComparer.Ordinal);
         if (v3)
         {
             int nText = r.U32();
-            for (int i = 0; i < nText; i++)
-            {
-                text[r.Str()] = r.Str();
-            }
+            for (int i = 0; i < nText; i++) text[r.Str()] = r.Str();
         }
 
         int nT = r.U32();
-        var tensors = new Dictionary<string, float[]>(nT, StringComparer.Ordinal);
+        var tensors = new Dictionary<string, TensorStorage>(nT, StringComparer.Ordinal);
         var shapes = new Dictionary<string, int[]>(nT, StringComparer.Ordinal);
         for (int ti = 0; ti < nT; ti++)
         {
@@ -89,20 +153,16 @@ public sealed class TzfArchive
                 dims[d] = r.U32();
                 n *= dims[d];
             }
-            if (n > int.MaxValue)
-            {
-                throw new TzfException("tensor too large");
-            }
+            if (n > int.MaxValue) throw new TzfException("tensor too large");
             int count = (int)n;
-            float[] values;
+            TensorStorage storage;
             if (!integer)
             {
                 r.Align4();
-                values = new float[count];
+                float[] values = new float[count];
                 for (int i = 0; i < count; i++)
-                {
                     values[i] = BitConverter.Int32BitsToSingle(r.I32());
-                }
+                storage = new FloatTensor(values);
             }
             else
             {
@@ -110,9 +170,7 @@ public sealed class TzfArchive
                 int group = r.U32();
                 byte st = r.U8();
                 if (dims.Length == 0 || count == 0 || group == 0)
-                {
                     throw new TzfException("bad integer tensor");
-                }
                 r.Align4();
                 int rows = dims[0];
                 int cols = count / rows;
@@ -136,44 +194,17 @@ public sealed class TzfArchive
                 else
                 {
                     for (int i = 0; i < ns; i++)
-                    {
                         scales[i] = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(scaleRaw.AsSpan(i * 4, 4)));
-                    }
                 }
-                // Dequantize to dense float32 of the logical shape (rows x cols), ignoring row padding beyond cols.
-                values = new float[count];
-                for (int rowI = 0; rowI < rows; rowI++)
-                {
-                    for (int c = 0; c < cols; c++)
-                    {
-                        int idx = rowI * row + c;
-                        sbyte code;
-                        if (bits == 8)
-                        {
-                            code = unchecked((sbyte)raw[idx]);
-                        }
-                        else
-                        {
-                            byte b = raw[idx / 2];
-                            int nib = (idx % 2 == 0) ? (b & 15) : (b >> 4);
-                            code = (sbyte)(nib - 8);
-                        }
-                        float scale = scales[rowI * (row / group) + c / group];
-                        values[rowI * cols + c] = code * scale;
-                    }
-                }
+                storage = new IntTensor(bits, group, row, raw, scales, st);
             }
-            tensors[name] = values;
+            tensors[name] = storage;
             shapes[name] = dims;
         }
 
         int nPieces = r.U32();
         var pieces = new List<string>(nPieces);
-        for (int i = 0; i < nPieces; i++)
-        {
-            pieces.Add(r.Str());
-        }
-
+        for (int i = 0; i < nPieces; i++) pieces.Add(r.Str());
         return new TzfArchive(magic, cfg, text, tensors, shapes, pieces);
     }
 
@@ -182,9 +213,7 @@ public sealed class TzfArchive
     public int C(string key, int lo, int hi)
     {
         if (!Config.TryGetValue(key, out int v) || v < lo || v > hi)
-        {
             throw new TzfException($"setting '{key}' missing or out of range");
-        }
         return v;
     }
 
@@ -192,20 +221,38 @@ public sealed class TzfArchive
 
     public float[] Take(string name, out int[] shape)
     {
-        if (!_tensors.Remove(name, out float[]? data) || !_shapes.Remove(name, out shape!))
-        {
+        if (!_tensors.Remove(name, out TensorStorage? data) || !_shapes.Remove(name, out shape!))
             throw new TzfException($"missing tensor '{name}'");
-        }
-        return data;
+        return data.AsFloat32(shape);
+    }
+
+    public bool TryTakeQuant(string name, out QuantMatrix quant, out int[] shape)
+    {
+        quant = null!;
+        shape = null!;
+        if (!_tensors.TryGetValue(name, out TensorStorage? data) || !_shapes.TryGetValue(name, out shape!))
+            return false;
+        if (data is not IntTensor it || !it.TryAsQuant(shape, out QuantMatrix? q) || q is null)
+            return false;
+        _tensors.Remove(name);
+        _shapes.Remove(name);
+        quant = q;
+        return true;
     }
 
     public float[] Get(string name, out int[] shape)
     {
-        if (!_tensors.TryGetValue(name, out float[]? data) || !_shapes.TryGetValue(name, out shape!))
-        {
+        if (!_tensors.TryGetValue(name, out TensorStorage? data) || !_shapes.TryGetValue(name, out shape!))
             throw new TzfException($"missing tensor '{name}'");
-        }
-        return data;
+        return data.AsFloat32(shape);
+    }
+
+    public IntTensor? GetInt(string name, out int[] shape)
+    {
+        shape = null!;
+        if (!_tensors.TryGetValue(name, out TensorStorage? data) || !_shapes.TryGetValue(name, out shape!))
+            return null;
+        return data as IntTensor;
     }
 
     public float[] Vec(string name, int expected)
@@ -214,19 +261,14 @@ public sealed class TzfArchive
         int n = 1;
         foreach (int d in shape) n *= d;
         if (n != expected)
-        {
             throw new TzfException($"tensor '{name}' expected {expected} values, got {n}");
-        }
         return v;
     }
 
     public float Scalar(string name)
     {
         float[] v = Take(name, out _);
-        if (v.Length != 1)
-        {
-            throw new TzfException($"scalar '{name}' has length {v.Length}");
-        }
+        if (v.Length != 1) throw new TzfException($"scalar '{name}' has length {v.Length}");
         return v[0];
     }
 
@@ -234,11 +276,7 @@ public sealed class TzfArchive
     {
         readonly byte[] _data;
         int _pos;
-
-        public Cursor(ReadOnlySpan<byte> data)
-        {
-            _data = data.ToArray();
-        }
+        public Cursor(ReadOnlySpan<byte> data) => _data = data.ToArray();
 
         public void ReadExact(Span<byte> dst)
         {

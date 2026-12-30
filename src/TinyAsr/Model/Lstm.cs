@@ -43,6 +43,8 @@ sealed class DecodingState
     public int Skip { get; set; }
     public int Run { get; set; }
 
+    DecodingState() { }
+
     public DecodingState(AsrModel m, int lang)
     {
         Lang = lang;
@@ -52,5 +54,20 @@ sealed class DecodingState
         C = new float[n];
         if (n > 0) m.LstmStepBlank(H, C);
         Out = m.InitDecoderOut(Ctx, H, lang);
+    }
+
+    public DecodingState Clone()
+    {
+        var c = new DecodingState
+        {
+            Lang = Lang,
+            Skip = Skip,
+            Run = Run,
+            Out = (float[])Out.Clone(),
+            H = (float[])H.Clone(),
+            C = (float[])C.Clone(),
+        };
+        c.Ctx.AddRange(Ctx);
+        return c;
     }
 }

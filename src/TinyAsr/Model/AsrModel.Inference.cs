@@ -23,14 +23,28 @@ public sealed partial class AsrModel
     internal int LstmHidden => _lstm?.Hidden ?? 0;
     internal int ContextSize => _context;
 
-    public List<AsrToken> Full(float[] audio, int lang)
+    public const int DefaultBeam = 4;
+
+    public List<AsrToken> Full(float[] audio, int lang, int beam = DefaultBeam)
     {
         int nFeat = Fbank.NumFrames(audio.Length);
         if (nFeat < 8) return [];
         float[] feats = _fbank.Frames(audio, 0, nFeat);
         var (enc, te) = EncodeFull(feats, nFeat, lang);
-        var dec = new DecodingState(this, lang);
-        return Greedy(enc, te, lang, dec, 0);
+        return Search(enc, te, lang, beam);
+    }
+
+    List<AsrToken> Search(float[] enc, int te, int lang, int beam)
+    {
+        if (beam <= 1)
+        {
+            var dec = new DecodingState(this, lang);
+            return Greedy(enc, te, lang, dec, 0);
+        }
+        if (_dur is not null) return BeamTdt(enc, te, lang, beam);
+        var hyps = new List<Hyp> { Hyp.Start(this, lang) };
+        BeamRnnt(enc, te, lang, hyps, 0, beam);
+        return Hyp.Best(hyps);
     }
 
     (float[] enc, int te) EncodeFull(float[] feats, int t, int lang)
@@ -228,5 +242,251 @@ public sealed partial class AsrModel
         float s = 0;
         for (int i = 0; i < logit.Length; i++) s += MathF.Exp(logit[i] - m);
         return m + MathF.Log(s);
+    }
+
+    static float LogSumExpSpan(ReadOnlySpan<float> logit, float m)
+    {
+        float s = 0;
+        for (int i = 0; i < logit.Length; i++) s += MathF.Exp(logit[i] - m);
+        return m + MathF.Log(s);
+    }
+
+    float[] JointRows(float[] ep, int i, List<Hyp> hyps)
+    {
+        int jd = _joinerEnc.N;
+        float[] h = new float[hyps.Count * jd];
+        for (int hi = 0; hi < hyps.Count; hi++)
+        {
+            float[] o = hyps[hi].Dec.Out;
+            for (int c = 0; c < jd; c++)
+                h[hi * jd + c] = MathF.Tanh(ep[i * jd + c] + o[c]);
+        }
+        return h;
+    }
+
+    void BeamRnnt(float[] enc, int t, int lang, List<Hyp> hyps, uint frame0, int beam)
+    {
+        float[] ep = _joinerEnc.Apply(enc, t);
+        (Linear output, uint[] ids) = _joinerOut[lang];
+        var cand = new List<(float score, int hi, int k, float lp)>(beam + 1);
+        for (int i = 0; i < t; i++)
+        {
+            cand.Clear();
+            int nh = hyps.Count;
+            float[] hrows = JointRows(ep, i, hyps);
+            float[] lg = output.Apply(hrows, nh);
+            int vn = lg.Length / nh;
+            for (int hi = 0; hi < nh; hi++)
+            {
+                ReadOnlySpan<float> logit = lg.AsSpan(hi * vn, vn);
+                float m = float.NegativeInfinity;
+                for (int k = 0; k < vn; k++) if (logit[k] > m) m = logit[k];
+                float lse = LogSumExpSpan(logit, m);
+                for (int k = 0; k < vn; k++)
+                {
+                    float score = hyps[hi].LogP + logit[k] - lse;
+                    if (cand.Count < beam || score > cand[^1].score)
+                    {
+                        int pos = cand.FindIndex(c => score > c.score);
+                        if (pos < 0) pos = cand.Count;
+                        cand.Insert(pos, (score, hi, k, logit[k] - lse));
+                        if (cand.Count > beam) cand.RemoveAt(cand.Count - 1);
+                    }
+                }
+            }
+            var next = new List<Hyp>(cand.Count);
+            foreach ((float score, int hi, int k, float lp) in cand)
+            {
+                uint id = ids[k];
+                Hyp hy = hyps[hi].Clone();
+                hy.LogP = score;
+                if (id != 0)
+                {
+                    hy.Toks.Add(new AsrToken { Id = id, Frame = frame0 + (uint)i, LogP = lp });
+                    hy.Pending = true;
+                }
+                Hyp? merge = next.Find(o => o.SameText(hy));
+                if (merge is not null)
+                {
+                    float a = MathF.Max(merge.LogP, hy.LogP);
+                    float b = MathF.Min(merge.LogP, hy.LogP);
+                    merge.LogP = a + MathF.Log(1f + MathF.Exp(b - a));
+                }
+                else next.Add(hy);
+            }
+            foreach (Hyp hy in next)
+            {
+                if (!hy.Pending) continue;
+                hy.Pending = false;
+                Advance(hy.Dec, hy.Toks[^1].Id);
+            }
+            hyps.Clear();
+            hyps.AddRange(next);
+        }
+    }
+
+    List<AsrToken> BeamTdt(float[] enc, int t, int lang, int beam)
+    {
+        if (t == 0) return [];
+        float[] ep = _joinerEnc.Apply(enc, t);
+        (Linear output, uint[] ids) = _joinerOut[lang];
+        var buckets = new List<Hyp>[t];
+        for (int i = 0; i < t; i++) buckets[i] = new List<Hyp>();
+        var done = new List<Hyp>();
+        buckets[0].Add(Hyp.Start(this, lang));
+        var lt = new List<float>();
+        var ld = new List<float>();
+        var top = new List<(float biased, int idx)>(beam + 1);
+        var cand = new List<(float score, int k, int d)>(beam + 1);
+
+        void Push(List<Hyp> list, Hyp hy)
+        {
+            Hyp? o = list.Find(x => x.SameText(hy));
+            if (o is not null)
+            {
+                float a = MathF.Max(o.LogP, hy.LogP);
+                float b = MathF.Min(o.LogP, hy.LogP);
+                o.LogP = a + MathF.Log(1f + MathF.Exp(b - a));
+            }
+            else list.Add(hy);
+        }
+
+        void LsmInto(ReadOnlySpan<float> v, List<float> dst)
+        {
+            float m = float.NegativeInfinity;
+            for (int i = 0; i < v.Length; i++) if (v[i] > m) m = v[i];
+            float lse = LogSumExpSpan(v, m);
+            dst.Clear();
+            for (int i = 0; i < v.Length; i++) dst.Add(v[i] - lse);
+        }
+
+        for (int i = 0; i < t; i++)
+        {
+            List<Hyp> cur = buckets[i];
+            buckets[i] = new List<Hyp>();
+            for (int round = 0; round <= 5; round++)
+            {
+                if (cur.Count == 0) break;
+                int keep = Math.Min(beam, cur.Count);
+                for (int j = 0; j < keep; j++)
+                {
+                    int best = j;
+                    for (int m = j + 1; m < cur.Count; m++)
+                        if (cur[m].LogP > cur[best].LogP) best = m;
+                    (cur[j], cur[best]) = (cur[best], cur[j]);
+                }
+                if (cur.Count > keep) cur.RemoveRange(keep, cur.Count - keep);
+
+                foreach (Hyp hy in cur)
+                {
+                    if (!hy.Pending) continue;
+                    hy.Pending = false;
+                    Advance(hy.Dec, hy.Toks[^1].Id);
+                }
+
+                var stay = new List<Hyp>();
+                int nh = cur.Count;
+                float[] hrows = JointRows(ep, i, cur);
+                float[] lgall = output.Apply(hrows, nh);
+                float[] ldall = _dur!.Apply(hrows, nh);
+                int vn = lgall.Length / nh, dn = ldall.Length / nh;
+                for (int hi = 0; hi < nh; hi++)
+                {
+                    Hyp hy = cur[hi];
+                    LsmInto(lgall.AsSpan(hi * vn, vn), lt);
+                    LsmInto(ldall.AsSpan(hi * dn, dn), ld);
+                    int kk = Math.Min(beam, lt.Count);
+                    top.Clear();
+                    for (int idx = 0; idx < lt.Count; idx++)
+                    {
+                        float biased = lt[idx];
+                        if (top.Count < kk || biased > top[^1].biased)
+                        {
+                            int pos = top.FindIndex(c => biased > c.biased);
+                            if (pos < 0) pos = top.Count;
+                            top.Insert(pos, (biased, idx));
+                            if (top.Count > kk) top.RemoveAt(top.Count - 1);
+                        }
+                    }
+                    cand.Clear();
+                    foreach ((float biased, int k) in top)
+                    {
+                        for (int d = 0; d < ld.Count; d++)
+                        {
+                            if (ids[k] == 0 && d == 0) continue;
+                            float score = hy.LogP + biased + ld[d];
+                            if (cand.Count < beam || score > cand[^1].score)
+                            {
+                                int pos = cand.FindIndex(c => score > c.score);
+                                if (pos < 0) pos = cand.Count;
+                                cand.Insert(pos, (score, k, d));
+                                if (cand.Count > beam) cand.RemoveAt(cand.Count - 1);
+                            }
+                        }
+                    }
+                    foreach ((float score, int k, int d) in cand)
+                    {
+                        uint id = ids[k];
+                        Hyp nhy = hy.Clone();
+                        nhy.LogP = score;
+                        if (id != 0)
+                        {
+                            nhy.Toks.Add(new AsrToken { Id = id, Frame = (uint)i, LogP = lt[k] });
+                            nhy.Pending = true;
+                        }
+                        if (d == 0) Push(stay, nhy);
+                        else if (i + d >= t) Push(done, nhy);
+                        else Push(buckets[i + d], nhy);
+                    }
+                }
+                cur = stay;
+            }
+            foreach (Hyp hy in cur)
+            {
+                if (hy.Pending)
+                {
+                    hy.Pending = false;
+                    Advance(hy.Dec, hy.Toks[^1].Id);
+                }
+                if (i + 1 >= t) Push(done, hy);
+                else Push(buckets[i + 1], hy);
+            }
+        }
+        return Hyp.Best(done);
+    }
+}
+
+sealed class Hyp
+{
+    public DecodingState Dec = null!;
+    public float LogP;
+    public List<AsrToken> Toks = new();
+    public bool Pending;
+
+    public static Hyp Start(AsrModel m, int lang) => new() { Dec = new DecodingState(m, lang), LogP = 0 };
+
+    public Hyp Clone() => new()
+    {
+        Dec = Dec.Clone(),
+        LogP = LogP,
+        Toks = new List<AsrToken>(Toks),
+        Pending = Pending,
+    };
+
+    public bool SameText(Hyp o)
+    {
+        if (Toks.Count != o.Toks.Count) return false;
+        for (int i = 0; i < Toks.Count; i++)
+            if (Toks[i].Id != o.Toks[i].Id) return false;
+        return true;
+    }
+
+    public static List<AsrToken> Best(List<Hyp> hyps)
+    {
+        if (hyps.Count == 0) return [];
+        Hyp best = hyps[0];
+        for (int i = 1; i < hyps.Count; i++)
+            if (hyps[i].LogP > best.LogP) best = hyps[i];
+        return best.Toks;
     }
 }

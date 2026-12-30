@@ -35,13 +35,13 @@ public sealed partial class AsrModel
         throw new ArgumentException($"language '{lang}' not in model");
     }
 
-    public string Transcribe(string wavPath, string lang = "")
-        => Transcribe(WavReader.ReadMono16k(wavPath), lang);
+    public string Transcribe(string wavPath, string lang = "", int beam = DefaultBeam)
+        => Transcribe(WavReader.ReadMono16k(wavPath), lang, beam);
 
-    public string Transcribe(float[] audio, string lang = "")
+    public string Transcribe(float[] audio, string lang = "", int beam = DefaultBeam)
     {
         int li = ResolveLang(lang);
-        return TokensToText(Full(audio, li), li);
+        return TokensToText(Full(audio, li, beam), li);
     }
 
     public string TokensToText(List<AsrToken> toks, int lang)
