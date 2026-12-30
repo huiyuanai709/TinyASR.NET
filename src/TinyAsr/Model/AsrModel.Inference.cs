@@ -18,10 +18,18 @@ public sealed partial class AsrModel
     List<(Linear Out, uint[] Ids)> _joinerOut = null!;
     Linear? _dur;
     Lstm? _lstm;
+    int _left, _chunk;
     readonly Fbank _fbank = new();
 
     internal int LstmHidden => _lstm?.Hidden ?? 0;
     internal int ContextSize => _context;
+    internal int LeftContext => _left;
+    internal int ChunkSize => _chunk;
+    internal Embed Embed => _embed;
+    internal IReadOnlyList<Stack> Stacks => _stacks;
+    internal float[] OutDownWeights => _outDown;
+    internal float[] LangVecAt(int lang) => _langVec[lang];
+    internal DecodingState NewDecoder(int lang) => new DecodingState(this, lang);
 
     public const int DefaultBeam = 4;
 
@@ -57,11 +65,12 @@ public sealed partial class AsrModel
         return Encode(e, tc);
     }
 
-    (float[] enc, int te) Encode(float[] x, int t)
+    (float[] enc, int te) Encode(float[] x, int t, List<LayerState[]>? states = null, ReadOnlySpan<bool> masked = default)
     {
         var outs = new List<float[]>();
         float[] cur = x;
         int cd = _stacks[0].Dim;
+        int left = states is null ? 0 : _left;
         for (int s = 0; s < _stacks.Count; s++)
         {
             Stack st = _stacks[s];
@@ -73,7 +82,7 @@ public sealed partial class AsrModel
                 cur = y;
                 cd = st.Dim;
             }
-            st.Forward(cur, t, 0, ReadOnlySpan<bool>.Empty, _posDim);
+            st.Forward(cur, t, left, masked.IsEmpty ? ReadOnlySpan<bool>.Empty : masked, _posDim, states == null ? null : states[s]);
             outs.Add((float[])cur.Clone());
         }
         int last = _stacks.Count - 1;
@@ -117,6 +126,12 @@ public sealed partial class AsrModel
         }
         return (y, dt);
     }
+
+    internal List<AsrToken> GreedyStream(float[] enc, int t, int lang, DecodingState dec, uint frame0)
+        => Greedy(enc, t, lang, dec, frame0);
+
+    internal (float[] enc, int te) EncodeStreaming(float[] e, int t, List<LayerState[]> states, ReadOnlySpan<bool> masked)
+        => Encode(e, t, states, masked);
 
     List<AsrToken> Greedy(float[] enc, int t, int lang, DecodingState dec, uint frame0)
     {

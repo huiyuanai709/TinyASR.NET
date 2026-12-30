@@ -3,6 +3,50 @@ using TinyAsr.Tzf;
 
 namespace TinyAsr.Zipformer;
 
+/// <summary>Streaming caches for one Zipformer layer (left-context keys / conv pads).</summary>
+sealed class LayerState
+{
+    public float[] Key = Array.Empty<float>();
+    public float[] Nonlin = Array.Empty<float>();
+    public float[] Val1 = Array.Empty<float>();
+    public float[] Val2 = Array.Empty<float>();
+    public float[] Conv1 = Array.Empty<float>();
+    public float[] Conv2 = Array.Empty<float>();
+
+    public static LayerState[] ForStack(Stack st, int leftFull)
+    {
+        int left = leftFull / st.Ds;
+        Layer l0 = st.Layers[0];
+        int qdim = l0.Attn.Heads * l0.Attn.Qd;
+        var states = new LayerState[st.Layers.Count];
+        for (int i = 0; i < states.Length; i++)
+        {
+            states[i] = new LayerState
+            {
+                Key = new float[left * qdim],
+                Nonlin = new float[left * l0.Nonlin.Hid],
+                Val1 = new float[left * l0.Sa1.InpN],
+                Val2 = new float[left * l0.Sa2.InpN],
+                Conv1 = new float[(l0.Conv1.Kernel / 2) * st.Dim],
+                Conv2 = new float[(l0.Conv2.Kernel / 2) * st.Dim],
+            };
+        }
+        return states;
+    }
+
+    /// <summary>Prepend cache, return full sequence, keep last cache.Length of the result in cache.</summary>
+    public static float[] CatCache(float[]? cache, float[] neu)
+    {
+        if (cache is null || cache.Length == 0) return neu;
+        int keep = cache.Length;
+        float[] all = new float[keep + neu.Length];
+        Array.Copy(cache, 0, all, 0, keep);
+        Array.Copy(neu, 0, all, keep, neu.Length);
+        Array.Copy(all, all.Length - keep, cache, 0, keep);
+        return all;
+    }
+}
+
 sealed class FeedForward
 {
     readonly Linear _inp, _out;
@@ -26,7 +70,7 @@ sealed class AttnWeights
         _inProj = inProj; _pos = pos; Heads = heads; Qd = qd; Pd = pd;
     }
 
-    public float[] Apply(ReadOnlySpan<float> x, int t, int left, ReadOnlySpan<bool> masked, ReadOnlySpan<float> pe)
+    public float[] Apply(ReadOnlySpan<float> x, int t, int left, ReadOnlySpan<bool> masked, ReadOnlySpan<float> pe, float[]? keyCache = null)
     {
         int h = Heads, qd = Qd, pd = Pd;
         float[] y = _inProj.Apply(x, t);
@@ -36,8 +80,7 @@ sealed class AttnWeights
         for (int i = 0; i < t; i++)
             Array.Copy(y, i * w + qdim, k, i * qdim, qdim);
         int tk = left + t;
-        // no streaming cache in full-context path: keys are just k
-        float[] keys = k;
+        float[] keys = LayerState.CatCache(keyCache, k);
         int np = left + 2 * t - 1;
         float[] p = _pos.Apply(pe, np);
         float[] output = new float[h * t * tk];
@@ -98,14 +141,15 @@ sealed class SelfAttn
 {
     readonly Linear _inp, _out;
     readonly int _heads;
+    public int InpN => _inp.N;
     public SelfAttn(Linear inp, Linear output, int heads) { _inp = inp; _out = output; _heads = heads; }
 
-    public void AddTo(Span<float> x, int t, ReadOnlySpan<float> wts, int tk)
+    public void AddTo(Span<float> x, int t, ReadOnlySpan<float> wts, int tk, float[]? cache = null)
     {
-        float[] v = _inp.Apply(x, t);
+        float[] v = LayerState.CatCache(cache, _inp.Apply(x, t));
         int d = _inp.N / _heads;
         float[] o = new float[t * _heads * d];
-        int vd = v.Length / t;
+        int vd = _inp.N;
         for (int hh = 0; hh < _heads; hh++)
         {
             for (int i = 0; i < t; i++)
@@ -128,19 +172,21 @@ sealed class NonlinAttn
 {
     readonly Linear _inp, _out;
     readonly int _hid;
+    public int Hid => _hid;
     public NonlinAttn(Linear inp, Linear output, int hid) { _inp = inp; _out = output; _hid = hid; }
 
-    public void AddTo(Span<float> x, int t, ReadOnlySpan<float> wts, int tk)
+    public void AddTo(Span<float> x, int t, ReadOnlySpan<float> wts, int tk, float[]? cache = null)
     {
         int hid = _hid;
         float[] z = _inp.Apply(x, t);
-        float[] xs = new float[t * hid];
+        float[] xsNew = new float[t * hid];
         for (int i = 0; i < t; i++)
         {
             for (int c = 0; c < hid; c++)
-                xs[i * hid + c] = z[i * 3 * hid + hid + c] * Acts.Tanh(z[i * 3 * hid + c]);
+                xsNew[i * hid + c] = z[i * 3 * hid + hid + c] * Acts.Tanh(z[i * 3 * hid + c]);
         }
-        // weighted with head 0
+        float[] xs = LayerState.CatCache(cache, xsNew);
+        // weighted with head 0 over full (left+t) keys
         float[] o = new float[t * hid];
         for (int i = 0; i < t; i++)
         {
@@ -163,6 +209,8 @@ sealed class ConvModule
     readonly float[] _causalW, _causalB, _chunkW, _chunkB, _scale;
     readonly int _dim, _kernel;
 
+    public int Dim => _dim;
+    public int Kernel => _kernel;
     public ConvModule(Linear inp, Linear output, float[] causalW, float[] causalB, float[] chunkW, float[] chunkB, float[] scale, int dim, int kernel)
     {
         _inp = inp; _out = output;
@@ -170,7 +218,7 @@ sealed class ConvModule
         _dim = dim; _kernel = kernel;
     }
 
-    public void AddTo(Span<float> x, int t)
+    public void AddTo(Span<float> x, int t, float[]? cache = null)
     {
         int d = _dim, k = _kernel, lp = k / 2;
         float[] g = new float[t * d];
@@ -181,7 +229,11 @@ sealed class ConvModule
                 g[i * d + c] = z[i * 2 * d + c] * Acts.Sigmoid(z[i * 2 * d + d + c]);
         }
         float[] pad = new float[(lp + t) * d];
+        if (cache is not null && cache.Length >= lp * d)
+            Array.Copy(cache, 0, pad, 0, lp * d);
         Array.Copy(g, 0, pad, lp * d, t * d);
+        if (cache is not null)
+            Array.Copy(pad, pad.Length - lp * d, cache, 0, lp * d);
         int half = lp + 1;
         float[] yo = new float[t * d];
         float[] btmp = new float[d];
@@ -237,20 +289,26 @@ sealed class Layer
         _bypass = bypass; _bypassMid = bypassMid;
     }
 
-    public void Forward(float[] x, int t, int left, ReadOnlySpan<bool> masked, ReadOnlySpan<float> pe)
+    public AttnWeights Attn => _attn;
+    public NonlinAttn Nonlin => _nonlin;
+    public SelfAttn Sa1 => _sa1;
+    public SelfAttn Sa2 => _sa2;
+    public ConvModule Conv1 => _conv1;
+    public ConvModule Conv2 => _conv2;
+
+    public void Forward(float[] x, int t, int left, ReadOnlySpan<bool> masked, ReadOnlySpan<float> pe, LayerState? st = null)
     {
         float[] orig = (float[])x.Clone();
         int tk = left + t;
-        float[] w = _attn.Apply(x, t, left, masked, pe);
+        float[] w = _attn.Apply(x, t, left, masked, pe, st?.Key);
         _ff1.AddTo(x, t);
-        _nonlin.AddTo(x, t, w.AsSpan(0, t * tk), tk); // head 0 weights for nonlin: first t*tk of head0
-        // nonlin uses wts[..t*tk] which is head 0 — AttnWeights lays out heads x t x tk, so head0 is first
-        _sa1.AddTo(x, t, w, tk);
-        _conv1.AddTo(x, t);
+        _nonlin.AddTo(x, t, w.AsSpan(0, t * tk), tk, st?.Nonlin);
+        _sa1.AddTo(x, t, w, tk, st?.Val1);
+        _conv1.AddTo(x, t, st?.Conv1);
         _ff2.AddTo(x, t);
         TensorUtil.Bypass(orig, x, _bypassMid);
-        _sa2.AddTo(x, t, w, tk);
-        _conv2.AddTo(x, t);
+        _sa2.AddTo(x, t, w, tk, st?.Val2);
+        _conv2.AddTo(x, t, st?.Conv2);
         _ff3.AddTo(x, t);
         _norm.Apply(x);
         TensorUtil.Bypass(orig, x, _bypass);
@@ -264,38 +322,40 @@ sealed class Stack
     public float[] Down = Array.Empty<float>();
     public float[] Combine = Array.Empty<float>();
 
-    public void Forward(float[] x, int t, int leftFull, ReadOnlySpan<bool> maskedFull, int posDim)
+    public void Forward(float[] x, int t, int leftFull, ReadOnlySpan<bool> maskedFull, int posDim, LayerState[]? states = null)
     {
         int d = Dim;
         int left = leftFull / Ds;
-        bool[] masked = new bool[left + t];
+        int tEff = Ds == 1 ? t : (t + Ds - 1) / Ds;
+        bool[] masked = new bool[left + tEff];
         for (int j = 0; j < left; j++)
             masked[j] = j * Ds < maskedFull.Length && maskedFull[j * Ds];
 
         if (Ds == 1)
         {
-            Run(Layers, x, t, left, masked, posDim);
+            Run(Layers, x, t, left, masked, posDim, states);
             return;
         }
         float[] orig = (float[])x.Clone();
         var (y, dt) = Downsample(x, t, d, Down);
-        Array.Resize(ref masked, left + dt);
-        Run(Layers, y, dt, left, masked, posDim);
+        bool[] m2 = new bool[left + dt];
+        Array.Copy(masked, 0, m2, 0, left);
+        Run(Layers, y, dt, left, m2, posDim, states);
         float[] up = new float[t * d];
         for (int i = 0; i < t; i++)
             Array.Copy(y, (i / Ds) * d, up, i * d, d);
         TensorUtil.Bypass(orig, up, Combine);
-        Array.Copy(up, x, x.Length);
+        Array.Copy(up, x, Math.Min(x.Length, up.Length));
     }
 
-    static void Run(List<Layer> layers, float[] x, int t, int left, bool[] masked, int posDim)
+    static void Run(List<Layer> layers, float[] x, int t, int left, bool[] masked, int posDim, LayerState[]? states)
     {
         int np = left + 2 * t - 1;
         float[] pe = new float[np * posDim];
         for (int i = 0; i < np; i++)
             Acts.RelPe(i - (left + t - 1), posDim, pe.AsSpan(i * posDim, posDim));
-        foreach (var layer in layers)
-            layer.Forward(x, t, left, masked, pe);
+        for (int i = 0; i < layers.Count; i++)
+            layers[i].Forward(x, t, left, masked, pe, states is null ? null : states[i]);
     }
 
     static (float[] y, int dt) Downsample(float[] x, int t, int d, float[] w)
@@ -355,13 +415,42 @@ sealed class Embed
 
     public (float[] x, int t) Forward(float[] feats, int t)
     {
+        var (rows, tc) = Convs(feats, t, pad: 3);
+        float[] z = ConvNeXt(rows, tc + 6);
+        return (Finish(z, tc), tc);
+    }
+
+    /// <summary>Subsampling convs. pad=3 for full-context; pad=0 for streaming (cache supplies context).</summary>
+    public (float[] rows, int tc) Convs(float[] feats, int t, int pad)
+    {
         var (x0, t0, f0) = Conv3(feats, t, 80, 1, _c0, 1, 1, 1, 0);
         var (x1, t1, f1) = Conv3(x0, t0, f0, 8, _c1, 2, 2, 0, 0);
-        var (rows, tc, _) = Conv3(x1, t1, f1, 32, _c2, 1, 2, 0, 3);
-        float[] z = ConvNeXt(rows, tc + 6);
-        float[] y = _out.Apply(z, tc);
+        var (rows, tc, _) = Conv3(x1, t1, f1, 32, _c2, 1, 2, 0, pad);
+        return (rows, tc);
+    }
+
+    /// <summary>
+    /// Streaming ConvNeXt: embedCache (3 rows) + convs output (tc rows, pad=0).
+    /// Returns t=tc-3 rows and updates embedCache to the next 3-row overlap.
+    /// </summary>
+    public float[] ConvNeXtStream(float[] embedCache, float[] xTc, int tc, out float[] nextCache)
+    {
+        int row = Fw * C3;
+        float[] rows = new float[(3 + tc) * row];
+        Array.Copy(embedCache, 0, rows, 0, 3 * row);
+        Array.Copy(xTc, 0, rows, 3 * row, tc * row);
+        int t = tc - 3;
+        float[] y = ConvNeXt(rows, tc + 3); // tIn=tc+3 → out t=tc-3
+        nextCache = new float[3 * row];
+        Array.Copy(rows, t * row, nextCache, 0, 3 * row);
+        return y;
+    }
+
+    public float[] Finish(float[] z, int t)
+    {
+        float[] y = _out.Apply(z, t);
         _norm.Apply(y);
-        return (y, tc);
+        return y;
     }
 
     float[] ConvNeXt(float[] rows, int tIn)

@@ -19,7 +19,7 @@ public sealed partial class AsrModel
         int left = w.C("left_context", 0, 1 << 16);
         int chunk = w.C("chunk", 1, 1 << 16);
         int context = w.C("context", 1, 16);
-        _ = left; _ = chunk;
+        
 
         var stacks = new List<Stack>();
         for (int s = 0; s < nStacks; s++)
@@ -168,6 +168,8 @@ public sealed partial class AsrModel
         model._decDim = decDim;
         model._context = context;
         model._posDim = posDim;
+        model._left = left;
+        model._chunk = chunk;
         model._joinerEnc = jEnc;
         model._joinerDec = jDec;
         model._joinerOut = joinerOut;

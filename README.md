@@ -16,13 +16,13 @@ Implemented for **Zipformer** TZF3–TZF7 packs (the common multilingual / Chine
 - Joiner + per-language output rows
 - Greedy and modified beam search (default beam=4) for RNN-T and TDT
 - Silero VAD (v5/v6 16 kHz) via a minimal ONNX weight reader
-- `AsrSession`: second-pass-only streaming with Partial / Commit (skip_stream-style)
+- `AsrSession`: stream first-pass partials + full-context commit on pause/finish
 - CLI: one-shot transcription and `--session` live mode
 
 Not in this build yet:
 
 - Zapformer (`arch=zapformer` / `arch=1`) packs — none of the currently shipped packs use it
-- Full live first-pass stream + end-of-turn head (session is second-pass re-decode only)
+- End-of-turn head
 - Context biasing graph
 - tinylid / tinypar
 
@@ -83,7 +83,7 @@ Against the upstream Rust `tinyasr` on the same clips (Asia/Shanghai box):
 | Kennedy EN (~3.8 s) | en | Ask not what your country can do for you. Ask what you can do for your country. | same |
 | Kennedy ZH (~4.8 s) | zh-Hans | 不要问你的国家能为你做什么，而要问你能为你的国家做什么。 | same (char-spaced in Rust UI) |
 
-Load (EN pack) ~0.6 s; one-shot decode ~3.5 s on this Linux box (Release, packed INT GEMM). Session re-decodes are slower because they re-run full-context passes as audio grows.
+Load (EN pack) ~0.6 s; one-shot decode ~3.5 s on this Linux box (Release, packed INT GEMM). Session ~7–9 s (stream live partials; one full-context pass at pause/finish).
 
 ## Layout
 

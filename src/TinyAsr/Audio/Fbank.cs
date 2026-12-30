@@ -61,6 +61,16 @@ public sealed class Fbank
 
     public static int NumFrames(int n) => (n + Shift / 2) / Shift;
 
+    public static int NumReady(int n) => n < 280 ? 0 : (n - 280) / Shift + 1;
+
+    public float[] FramesAt(ReadOnlySpan<float> x, int off, int lo, int hi)
+    {
+        float[] output = new float[(hi - lo) * Bins];
+        for (int i = lo; i < hi; i++)
+            Frame(x, off, i, output.AsSpan((i - lo) * Bins, Bins));
+        return output;
+    }
+
     public float[] Frames(ReadOnlySpan<float> x, int lo, int hi)
     {
         float[] outBuf = new float[(hi - lo) * Bins];

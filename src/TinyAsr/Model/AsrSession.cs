@@ -14,8 +14,9 @@ public sealed record CommitEvent(IReadOnlyList<AsrWord> Words) : AsrEvent;
 public sealed record PartialEvent(IReadOnlyList<AsrWord> Open, IReadOnlyList<AsrWord> Tail) : AsrEvent;
 
 /// <summary>
-/// Live session: Silero VAD + periodic full-context re-decode of the open region
-/// (second-pass-only, similar to tinyasr skip_stream). Emits Partial and Commit.
+/// Live session matching tinyasr: streaming first-pass partials + periodic full-context
+/// re-decode of the open region (beam search). Mid-utterance refreshes use beam=1;
+/// sentence-end / finish use the configured beam.
 /// </summary>
 public sealed class AsrSession
 {
@@ -30,16 +31,19 @@ public sealed class AsrSession
     readonly SileroVad _vad;
     readonly int _lang;
     readonly int _beam;
+    readonly AsrStream _stream;
     readonly VadState _vst = new();
     readonly List<float> _pending = new();
     readonly List<float> _audio = new();
     readonly List<bool> _voiced = new();
+    readonly List<AsrToken> _stoks = new();
     int _vadDone;
     bool _vadIn;
     bool _finished;
     int _open0;
     int _lastFullAt;
     string _lastPartial = "";
+    readonly List<AsrWord> _open = new();
 
     public AsrSession(AsrModel model, SileroVad vad, string lang = "", int beam = AsrModel.DefaultBeam)
     {
@@ -47,6 +51,7 @@ public sealed class AsrSession
         _vad = vad;
         _lang = model.ResolveLang(lang);
         _beam = beam <= 0 ? AsrModel.DefaultBeam : beam;
+        _stream = new AsrStream(model, _lang);
     }
 
     public List<AsrEvent> Push(ReadOnlySpan<float> samples)
@@ -56,8 +61,13 @@ public sealed class AsrSession
         for (int i = 0; i < samples.Length; i++) _pending.Add(samples[i]);
         while (_pending.Count >= Fr)
         {
-            for (int i = 0; i < Fr; i++) _audio.Add(_pending[i]);
+            float[] frame = new float[Fr];
+            for (int i = 0; i < Fr; i++) frame[i] = _pending[i];
             _pending.RemoveRange(0, Fr);
+            for (int i = 0; i < Fr; i++) _audio.Add(frame[i]);
+
+            List<AsrToken> neu = _stream.Accept(frame);
+            if (neu.Count > 0) _stoks.AddRange(neu);
 
             while (_vadDone + SileroVad.Chunk <= _audio.Count)
             {
@@ -71,11 +81,11 @@ public sealed class AsrSession
             int frames = _audio.Count / Fr;
             while (_voiced.Count < frames) _voiced.Add(_vadIn);
 
-            int pos = _audio.Count;
-            bool wantRefresh = pos - _lastFullAt >= RefreshSamples;
             bool atPause = IsPause(frames);
-            if (wantRefresh || atPause)
-                events.AddRange(Redecode(frames, commit: atPause && HasSpeechSinceOpen()));
+            if (atPause && HasSpeechSinceOpen())
+                events.AddRange(Redecode(frames, commit: true));
+            else
+                events.AddRange(EmitPartialFromStream());
         }
         return events;
     }
@@ -85,6 +95,7 @@ public sealed class AsrSession
         var events = new List<AsrEvent>();
         if (_finished) return events;
         _finished = true;
+        _stoks.AddRange(_stream.Finish());
         if (_pending.Count > 0)
         {
             while (_pending.Count % Fr != 0) _pending.Add(0);
@@ -95,6 +106,36 @@ public sealed class AsrSession
         events.AddRange(Redecode(frames, commit: true));
         return events;
     }
+
+    List<AsrEvent> EmitPartialFromStream()
+    {
+        var events = new List<AsrEvent>();
+        float openStart = _open0 * Fr / (float)Sr;
+        List<AsrWord> streamWords = TokensToWords(_stoks, 0)
+            .Where(w => w.Start >= openStart - 0.05f)
+            .ToList();
+        float after = _open.Count > 0 ? _open[^1].End + 0.04f : openStart;
+        var lastNorms = _open.TakeLast(3).Select(w => Norm(w.Text)).ToList();
+        float lastTe = _open.Count > 0 ? _open[^1].End : -1;
+        var tail = new List<AsrWord>();
+        foreach (AsrWord w in streamWords.Where(w => w.Start >= after))
+        {
+            string nt = Norm(w.Text);
+            if (lastTe >= 0 && w.Start < lastTe + 0.8f && lastNorms.Any(ln => ln == nt || (!string.IsNullOrEmpty(ln) && nt.Length >= 2 && (ln.StartsWith(nt) || nt.StartsWith(ln)))))
+                continue;
+            tail.Add(w);
+        }
+        List<AsrWord> shown = _open.Concat(tail).ToList();
+        string text = JoinWords(shown);
+        if (text != _lastPartial)
+        {
+            _lastPartial = text;
+            events.Add(new PartialEvent(_open.ToList(), tail));
+        }
+        return events;
+    }
+
+    static string Norm(string s) => s.Trim().ToLowerInvariant();
 
     List<AsrEvent> Redecode(int frames, bool commit)
     {
@@ -108,29 +149,39 @@ public sealed class AsrSession
         if (s1 <= s0) return events;
         float[] slice = new float[s1 - s0];
         for (int i = 0; i < slice.Length; i++) slice[i] = _audio[s0 + i];
-        List<AsrToken> toks = _model.Full(slice, _lang, _beam);
+
+        // Mid-utterance refresh: beam 1 (like tinyasr low_cpu); commit/finish: full beam
+        int beam = commit ? _beam : 1;
+        List<AsrToken> toks = _model.Full(slice, _lang, beam);
         List<AsrWord> words = TokensToWords(toks, f0);
         float openStart = startFrame * Fr / (float)Sr;
         words = words.Where(w => w.End >= openStart - 0.05f).ToList();
+        _open.Clear();
+        _open.AddRange(words);
 
         if (commit && words.Count > 0)
         {
             _open0 = frames;
+            _open.Clear();
             _lastPartial = "";
             events.Add(new CommitEvent(words));
             events.Add(new PartialEvent([], []));
         }
         else
         {
-            string shown = string.Join(LangUsesChar() ? "" : " ", words.Select(w => w.Text));
-            if (shown != _lastPartial)
+            events.AddRange(EmitPartialFromStream());
+            if (_lastPartial.Length == 0 && words.Count > 0)
             {
+                string shown = JoinWords(words);
                 _lastPartial = shown;
                 events.Add(new PartialEvent(words, []));
             }
         }
         return events;
     }
+
+    string JoinWords(IEnumerable<AsrWord> words)
+        => string.Join(LangUsesChar() ? "" : " ", words.Select(w => w.Text));
 
     bool LangUsesChar() => _model.Languages[_lang].Units == "char";
 
@@ -193,4 +244,5 @@ public sealed class AsrSession
         Flush();
         return words;
     }
+
 }
