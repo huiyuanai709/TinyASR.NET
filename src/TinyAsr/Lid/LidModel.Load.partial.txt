@@ -1,0 +1,51 @@
+using System.IO.Compression;
+using TinyAsr.Kernels;
+
+namespace TinyAsr.Lid;
+
+public enum LidMode { Fast, Exact }
+
+public sealed partial class LidModel
+{
+    public const int SampleRate = 16000;
+    internal const int Hop = 160;
+    internal const int NFft = 400;
+    internal const int NBins = NFft / 2 + 1;
+    internal const int MaxSamples = 30 * SampleRate;
+    internal const int MaxPos = MaxSamples / Hop / 2;
+
+    readonly int _nMels, _d, _heads;
+    readonly List<string> _langs;
+    readonly List<int[]> _sisters;
+    readonly float[] _melFilters;
+    readonly LidFft _fft = new();
+    readonly float[] _pos;
+    readonly Linear _conv1, _conv2;
+    readonly List<LidLayer> _layers;
+    readonly float[] _lnOutW, _lnOutB, _pool, _poolB, _normW, _normB;
+    readonly Linear _head;
+
+    LidModel(int nMels, int d, int heads, List<string> langs, List<int[]> sisters, float[] melFilters, float[] pos,
+        Linear conv1, Linear conv2, List<LidLayer> layers,
+        float[] lnOutW, float[] lnOutB, float[] pool, float[] poolB, float[] normW, float[] normB, Linear head)
+    {
+        _nMels = nMels; _d = d; _heads = heads; _langs = langs; _sisters = sisters;
+        _melFilters = melFilters; _pos = pos; _conv1 = conv1; _conv2 = conv2; _layers = layers;
+        _lnOutW = lnOutW; _lnOutB = lnOutB; _pool = pool; _poolB = poolB; _normW = normW; _normB = normB; _head = head;
+    }
+
+    public IReadOnlyList<string> Languages => _langs;
+
+    public static LidModel Load(string path)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
+        {
+            using var ms = new MemoryStream(bytes);
+            using var gz = new GZipStream(ms, CompressionMode.Decompress);
+            using var outMs = new MemoryStream();
+            gz.CopyTo(outMs);
+            bytes = outMs.ToArray();
+        }
+        return FromBytes(bytes);
+    }
