@@ -11,3 +11,5 @@ models/*.meta.json
 !models/.gitkeep
 
 .scratch/
+models/*.bin*
+models/*.tpar*

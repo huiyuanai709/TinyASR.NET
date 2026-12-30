@@ -23,7 +23,7 @@ Not in this build yet:
 
 - Zapformer (`arch=zapformer` / `arch=1`) packs — none of the currently shipped packs use it
 - End-of-turn head
-- tinylid / tinypar (no model packs present in this workspace)
+- tinylid / tinypar managed ports (upstream `tinylid.bin.gz` / `tinypar.tpar.gz` available; not ported yet)
 
 ## Models
 
