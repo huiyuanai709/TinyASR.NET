@@ -233,6 +233,7 @@ public sealed class AsrSession
         foreach (AsrToken tok in toks)
         {
             if (tok.Id == 0 || tok.Id >= (uint)_model.Pieces.Count) continue;
+            if (tok.Id == AsrModel.EouTokenId) continue;
             string piece = _model.Pieces[(int)tok.Id];
             if (piece.Length >= 2 && piece[0] == '<' && piece[^1] == '>') continue;
             float t0 = (frameBase + tok.Frame) * Fr / (float)Sr;

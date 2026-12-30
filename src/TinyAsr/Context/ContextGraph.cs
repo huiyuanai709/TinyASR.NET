@@ -1,3 +1,4 @@
+using TinyAsr.Model;
 namespace TinyAsr.Context;
 
 /// <summary>Shallow-fusion Aho-Corasick context biasing over BPE ids (tinyasr ContextGraph).</summary>
@@ -179,6 +180,7 @@ public sealed partial class ContextGraph
             _allowed = allowedIds
                 .Where(id => id != 0 && id != EouToken
                     && id < (uint)pieces.Count
+                    && id != AsrModel.EouTokenId
                     && pieces[(int)id].Length > 0
                     && pieces[(int)id][0] != '<')
                 .Distinct()

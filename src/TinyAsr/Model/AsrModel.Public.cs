@@ -67,6 +67,9 @@ public sealed partial class AsrModel
         return TokensToText(Full(audio, li, beam, ctx), li);
     }
 
+    /// <summary>tinyasr v5.6 end-of-utterance token id (piece string is often ASCII '"').</summary>
+    public const uint EouTokenId = 12;
+
     public string TokensToText(List<AsrToken> toks, int lang)
     {
         var sb = new StringBuilder();
@@ -74,7 +77,7 @@ public sealed partial class AsrModel
         string units = Languages[lang].Units;
         foreach (AsrToken tok in toks)
         {
-            if (tok.Id == 0 || tok.Id >= (uint)Pieces.Count) continue;
+            if (tok.Id == 0 || tok.Id == EouTokenId || tok.Id >= (uint)Pieces.Count) continue;
             string piece = Pieces[(int)tok.Id];
             if (piece.Length >= 2 && piece[0] == '<' && piece[^1] == '>') continue;
             if (piece.Length > 0 && piece[0] == '▁')
