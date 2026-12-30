@@ -23,8 +23,7 @@ Not in this build yet:
 
 - Zapformer (`arch=zapformer` / `arch=1`) packs — none of the currently shipped packs use it
 - End-of-turn head
-- Context biasing graph
-- tinylid / tinypar
+- tinylid / tinypar (no model packs present in this workspace)
 
 ## Models
 
@@ -54,6 +53,9 @@ using TinyAsr.Vad;
 
 AsrModel model = AsrModel.Load("models/zh.tzf.gz");
 string text = model.Transcribe("audio.wav", "zh-Hans"); // default beam=4
+
+var ctx = model.BuildContextPhrases("en", new[] { "Durov", "Telegram" });
+string biased = model.Transcribe("audio.wav", "en", ctx: ctx);
 
 SileroVad vad = SileroVad.Load("models/silero_vad.onnx.gz");
 var session = new AsrSession(model, vad, "zh-Hans");

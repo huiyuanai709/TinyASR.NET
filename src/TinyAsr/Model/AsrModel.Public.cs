@@ -1,5 +1,6 @@
 using System.Text;
 using TinyAsr.Audio;
+using TinyAsr.Context;
 
 namespace TinyAsr.Model;
 
@@ -35,13 +36,19 @@ public sealed partial class AsrModel
         throw new ArgumentException($"language '{lang}' not in model");
     }
 
-    public string Transcribe(string wavPath, string lang = "", int beam = DefaultBeam)
-        => Transcribe(WavReader.ReadMono16k(wavPath), lang, beam);
+    public string Transcribe(string wavPath, string lang = "", int beam = DefaultBeam, ContextGraph? ctx = null)
+        => Transcribe(WavReader.ReadMono16k(wavPath), lang, beam, ctx);
 
-    public string Transcribe(float[] audio, string lang = "", int beam = DefaultBeam)
+    public ContextGraph? BuildContextPhrases(string lang, IEnumerable<string> phrases, float score = ContextGraph.DefaultScore)
     {
         int li = ResolveLang(lang);
-        return TokensToText(Full(audio, li, beam), li);
+        return ContextGraph.FromPhrases(Pieces, _joinerOut[li].Ids, phrases, score);
+    }
+
+    public string Transcribe(float[] audio, string lang = "", int beam = DefaultBeam, ContextGraph? ctx = null)
+    {
+        int li = ResolveLang(lang);
+        return TokensToText(Full(audio, li, beam, ctx), li);
     }
 
     public string TokensToText(List<AsrToken> toks, int lang)

@@ -1,4 +1,5 @@
 using TinyAsr.Audio;
+using TinyAsr.Context;
 using TinyAsr.Kernels;
 using TinyAsr.Zipformer;
 
@@ -33,25 +34,29 @@ public sealed partial class AsrModel
 
     public const int DefaultBeam = 4;
 
-    public List<AsrToken> Full(float[] audio, int lang, int beam = DefaultBeam)
+    public List<AsrToken> Full(float[] audio, int lang, int beam = DefaultBeam, ContextGraph? ctx = null)
     {
         int nFeat = Fbank.NumFrames(audio.Length);
         if (nFeat < 8) return [];
         float[] feats = _fbank.Frames(audio, 0, nFeat);
         var (enc, te) = EncodeFull(feats, nFeat, lang);
-        return Search(enc, te, lang, beam);
+        return Search(enc, te, lang, beam, ctx);
     }
 
-    List<AsrToken> Search(float[] enc, int te, int lang, int beam)
+    List<AsrToken> Search(float[] enc, int te, int lang, int beam, ContextGraph? ctx = null)
     {
         if (beam <= 1)
         {
             var dec = new DecodingState(this, lang);
             return Greedy(enc, te, lang, dec, 0);
         }
-        if (_dur is not null) return BeamTdt(enc, te, lang, beam);
+        if (_dur is not null) return BeamTdt(enc, te, lang, beam, ctx);
         var hyps = new List<Hyp> { Hyp.Start(this, lang) };
-        BeamRnnt(enc, te, lang, hyps, 0, beam);
+        BeamRnnt(enc, te, lang, hyps, 0, beam, ctx);
+        if (ctx is not null)
+        {
+            foreach (Hyp h in hyps) h.LogP += ctx.Finalize(h.Ctx);
+        }
         return Hyp.Best(hyps);
     }
 
@@ -279,7 +284,7 @@ public sealed partial class AsrModel
         return h;
     }
 
-    void BeamRnnt(float[] enc, int t, int lang, List<Hyp> hyps, uint frame0, int beam)
+    void BeamRnnt(float[] enc, int t, int lang, List<Hyp> hyps, uint frame0, int beam, ContextGraph? ctx)
     {
         float[] ep = _joinerEnc.Apply(enc, t);
         (Linear output, uint[] ids) = _joinerOut[lang];
@@ -300,6 +305,11 @@ public sealed partial class AsrModel
                 for (int k = 0; k < vn; k++)
                 {
                     float score = hyps[hi].LogP + logit[k] - lse;
+                    if (ctx is not null)
+                    {
+                        uint id0 = ids[k];
+                        if (id0 != 0) score += ctx.Delta(hyps[hi].Ctx, id0);
+                    }
                     if (cand.Count < beam || score > cand[^1].score)
                     {
                         int pos = cand.FindIndex(c => score > c.score);
@@ -317,6 +327,11 @@ public sealed partial class AsrModel
                 hy.LogP = score;
                 if (id != 0)
                 {
+                    if (ctx is not null)
+                    {
+                        var (ns, _) = ctx.Step(hy.Ctx, id);
+                        hy.Ctx = ns;
+                    }
                     hy.Toks.Add(new AsrToken { Id = id, Frame = frame0 + (uint)i, LogP = lp });
                     hy.Pending = true;
                 }
@@ -340,7 +355,7 @@ public sealed partial class AsrModel
         }
     }
 
-    List<AsrToken> BeamTdt(float[] enc, int t, int lang, int beam)
+    List<AsrToken> BeamTdt(float[] enc, int t, int lang, int beam, ContextGraph? ctx)
     {
         if (t == 0) return [];
         float[] ep = _joinerEnc.Apply(enc, t);
@@ -467,6 +482,10 @@ public sealed partial class AsrModel
                 else Push(buckets[i + 1], hy);
             }
         }
+        if (ctx is not null)
+        {
+            foreach (Hyp h in done) h.LogP += ctx.Finalize(h.Ctx);
+        }
         return Hyp.Best(done);
     }
 }
@@ -477,6 +496,7 @@ sealed class Hyp
     public float LogP;
     public List<AsrToken> Toks = new();
     public bool Pending;
+    public ushort Ctx;
 
     public static Hyp Start(AsrModel m, int lang) => new() { Dec = new DecodingState(m, lang), LogP = 0 };
 
@@ -486,6 +506,7 @@ sealed class Hyp
         LogP = LogP,
         Toks = new List<AsrToken>(Toks),
         Pending = Pending,
+        Ctx = Ctx,
     };
 
     public bool SameText(Hyp o)
