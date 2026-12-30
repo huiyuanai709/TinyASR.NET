@@ -9,3 +9,5 @@ models/*.onnx
 models/*.onnx.gz
 models/*.meta.json
 !models/.gitkeep
+
+.scratch/
