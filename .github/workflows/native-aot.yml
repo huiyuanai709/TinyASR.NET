@@ -214,19 +214,19 @@ jobs:
           cp models/zh.tzf.gz models/en-es-it-pt.tzf.gz models/yue.tzf.gz models/ja.tzf.gz \
              models/silero_vad.onnx.gz models/tinylid.bin.gz models/tinypar.tpar.gz "$stage/models/"
           # macOS asks for microphone permission only for app bundles that carry
-          # NSMicrophoneUsageDescription, so ship the desktop client as TinyASR.app.
+          # NSMicrophoneUsageDescription, so ship the desktop client as TinyASRLive.app.
           # The models directory is found by walking up from Contents/MacOS.
           if [ "${{ runner.os }}" = "macOS" ]; then
-            mkdir -p "$stage/TinyASR.app/Contents/MacOS"
-            mv "$stage/TinyAsr.App" "$stage/TinyASR.app/Contents/MacOS/"
+            mkdir -p "$stage/TinyASRLive.app/Contents/MacOS"
+            mv "$stage/TinyAsr.App" "$stage/TinyASRLive.app/Contents/MacOS/"
             for lib in libSkiaSharp.dylib libHarfBuzzSharp.dylib; do
-              if [ -f "$stage/$lib" ]; then mv "$stage/$lib" "$stage/TinyASR.app/Contents/MacOS/"; fi
+              if [ -f "$stage/$lib" ]; then mv "$stage/$lib" "$stage/TinyASRLive.app/Contents/MacOS/"; fi
             done
-            cp src/TinyAsr.App/Info.plist "$stage/TinyASR.app/Contents/Info.plist"
-            chmod +x "$stage/TinyASR.app/Contents/MacOS/TinyAsr.App"
-            codesign --force --deep --sign - "$stage/TinyASR.app"
-            codesign --verify --verbose "$stage/TinyASR.app"
-            grep -q NSMicrophoneUsageDescription "$stage/TinyASR.app/Contents/Info.plist"
+            cp src/TinyAsr.App/Info.plist "$stage/TinyASRLive.app/Contents/Info.plist"
+            chmod +x "$stage/TinyASRLive.app/Contents/MacOS/TinyAsr.App"
+            codesign --force --deep --sign - "$stage/TinyASRLive.app"
+            codesign --verify --verbose "$stage/TinyASRLive.app"
+            grep -q NSMicrophoneUsageDescription "$stage/TinyASRLive.app/Contents/Info.plist"
           fi
           if command -v zip >/dev/null 2>&1; then
             (cd artifacts/stage && zip -r "../../dist/tinyasr-$SKU.zip" "tinyasr-$SKU")
@@ -255,7 +255,7 @@ jobs:
           if [ "$RID" = "win-x64" ]; then
             cli="$root/TinyAsr.Cli.exe"; app="$root/TinyAsr.App.exe"
           elif [ "${{ runner.os }}" = "macOS" ]; then
-            cli="$root/TinyAsr.Cli"; app="$root/TinyASR.app/Contents/MacOS/TinyAsr.App"
+            cli="$root/TinyAsr.Cli"; app="$root/TinyASRLive.app/Contents/MacOS/TinyAsr.App"
           else
             cli="$root/TinyAsr.Cli"; app="$root/TinyAsr.App"
           fi

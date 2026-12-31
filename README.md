@@ -91,7 +91,7 @@ From source: `dotnet run --project src/TinyAsr.Cli -c Release -- testdata/zh16.w
 dotnet run --project src/TinyAsr.App -c Release
 ```
 
-Microphone capture uses PulseAudio/PipeWire (`libpulse-simple`, falling back to ALSA) on Linux, winmm on Windows, and Audio Queue on macOS. On macOS the packaged client is `TinyASR.app`, which declares `NSMicrophoneUsageDescription`; allow microphone access when asked. If the microphone cannot be opened, the status line shows the error.
+Microphone capture uses PulseAudio/PipeWire (`libpulse-simple`, falling back to ALSA) on Linux, winmm on Windows, and Audio Queue on macOS. On macOS the packaged client is `TinyASRLive.app`, which declares `NSMicrophoneUsageDescription`; allow microphone access when asked. If the microphone cannot be opened, the status line shows the error.
 
 Headless checks:
 
@@ -111,7 +111,7 @@ The [Native AOT packages](.github/workflows/native-aot.yml) workflow builds self
 | `tinyasr-osx-arm64` | macOS, Apple Silicon | Apple Silicon |
 | `tinyasr-osx-x64-avx2` | macOS, Intel | AVX2 |
 
-The x64 packages are Native AOT builds for AVX2, which runs on any x64 CPU with AVX2. Each package contains the `TinyAsr.Cli` command-line tool, the `TinyAsr.App` desktop client (`TinyASR.app` on macOS) with its SkiaSharp/HarfBuzz native libraries, and the bundled `models/` directory, so neither program needs a model argument.
+The x64 packages are Native AOT builds for AVX2, which runs on any x64 CPU with AVX2. Each package contains the `TinyAsr.Cli` command-line tool, the `TinyAsr.App` desktop client (`TinyASRLive.app` on macOS) with its SkiaSharp/HarfBuzz native libraries, and the bundled `models/` directory, so neither program needs a model argument.
 
 ```bash
 unzip tinyasr-linux-x64-avx2.zip
