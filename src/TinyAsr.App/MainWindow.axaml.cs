@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using TinyAsr.Model;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
@@ -30,20 +31,40 @@ public partial class MainWindow : Window
 
     void PrepareModels()
     {
-        try
+        // Runs off the UI thread: missing models are downloaded here, which can take a while.
+        RecordButton.IsEnabled = false;
+        StatusText.Text = "Loading models...";
+        ModelsText.Text = "Models: checking local models and cache " + ModelStore.CacheDirectory;
+        Task.Run(() =>
         {
-            var probe = new LiveTranscriber();
-            string dir = probe.Prepare();
-            ModelsText.Text = "Models: " + dir + " (language and model are chosen automatically)";
-            StatusText.Text = "Ready";
-            _modelsReady = true;
-        }
-        catch (Exception ex)
-        {
-            ModelsText.Text = "Models: not found";
-            StatusText.Text = ex.Message;
-            RecordButton.IsEnabled = false;
-        }
+            try
+            {
+                var probe = new LiveTranscriber { DownloadProgress = ShowDownload };
+                string dir = probe.Prepare();
+                Ui(() =>
+                {
+                    ModelsText.Text = "Models: " + dir + " (language and model are chosen automatically; cache " + ModelStore.CacheDirectory + ")";
+                    StatusText.Text = "Ready";
+                    _modelsReady = true;
+                    RecordButton.IsEnabled = true;
+                });
+            }
+            catch (Exception ex)
+            {
+                Ui(() =>
+                {
+                    ModelsText.Text = "Models: not available";
+                    StatusText.Text = ex.Message;
+                    RecordButton.IsEnabled = false;
+                });
+            }
+        });
+    }
+
+    void ShowDownload(ModelDownloadProgress p)
+    {
+        string text = ModelStore.Describe(p);
+        Ui(() => StatusText.Text = text);
     }
 
     void OnRecordClick(object? sender, RoutedEventArgs e)
@@ -64,10 +85,9 @@ public partial class MainWindow : Window
     {
         if (!_modelsReady) return;
         while (_queue.TryDequeue(out _)) { }
-        _live = new LiveTranscriber();
+        _live = new LiveTranscriber { DownloadProgress = ShowDownload };
         try
         {
-            _live.Prepare();
             _mic = Microphone.Create();
             _mic.Start(samples => _queue.Enqueue(samples));
         }
@@ -112,6 +132,9 @@ public partial class MainWindow : Window
     {
         try
         {
+            // Normally already loaded at startup; if a model is missing it is downloaded here, off the UI thread.
+            // Audio captured meanwhile waits in the queue.
+            live.Prepare();
             while (true)
             {
                 bool any = false;

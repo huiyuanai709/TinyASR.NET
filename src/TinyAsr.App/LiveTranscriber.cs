@@ -52,29 +52,36 @@ public sealed class LiveTranscriber
     /// <summary>True once the language has been detected (or detection was given up).</summary>
     public bool LanguageSettled => _settled;
 
+    /// <summary>Receives download progress when a required model is fetched. May be called from a background thread.</summary>
+    public Action<ModelDownloadProgress>? DownloadProgress { get; set; }
+
     public LiveTranscriber(int beam = AsrModel.DefaultBeam) => _beam = beam;
 
-    /// <summary>Loads tinylid, the VAD and the default model, and checks the bundled models directory.</summary>
+    /// <summary>Loads tinylid, the VAD and the default model, downloading any that are missing.</summary>
     public string Prepare()
     {
-        _modelsDir = ModelAutoSelect.RequireModelsDirectory();
-        _lid = LidModel.Load(ModelAutoSelect.RequireFile(_modelsDir, ModelAutoSelect.LidFile));
-        _vad = SileroVad.Load(ModelAutoSelect.RequireFile(_modelsDir, ModelAutoSelect.VadFile));
-        _model = AsrModel.Load(ModelAutoSelect.RequireFile(_modelsDir, DefaultModelFile));
+        // Each file comes from a local models/ folder, the cache, or a download.
+        string lidPath = ModelStore.Ensure(ModelAutoSelect.LidFile, DownloadProgress);
+        string vadPath = ModelStore.Ensure(ModelAutoSelect.VadFile, DownloadProgress);
+        string defaultPath = ModelStore.Ensure(DefaultModelFile, DownloadProgress);
+        _modelsDir = Path.GetDirectoryName(lidPath)!;
+        _lid = LidModel.Load(lidPath);
+        _vad = SileroVad.Load(vadPath);
+        _model = AsrModel.Load(defaultPath);
         _modelFile = DefaultModelFile;
         _lang = DefaultLanguage;
         _session = new AsrSession(_model, _vad, _lang, _beam);
         _loaded[DefaultModelFile] = _model;
-        // Load the other bundled models in the background so a language switch does not wait for a model load.
-        string dir = _modelsDir;
+        // Load other language models that are already present in the background so a language switch does not wait for a model load.
+        // Models that are not present are not downloaded here; they are downloaded only if the detected language needs them.
         _preload = Task.Factory.StartNew(() =>
         {
             try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; } catch (Exception) { }
             foreach (string file in ModelAutoSelect.BundledFiles)
             {
                 if (!file.EndsWith(".tzf.gz", StringComparison.OrdinalIgnoreCase) || file == DefaultModelFile) continue;
-                string path = Path.Combine(dir, file);
-                if (!File.Exists(path)) continue;
+                string? path = ModelStore.FindExisting(file);
+                if (path is null) continue;
                 try
                 {
                     AsrModel m = AsrModel.Load(path);
@@ -177,8 +184,14 @@ public sealed class LiveTranscriber
                 return new DetectionOutcome(choice, null, null, null);
             AsrModel model;
             lock (_loaded) _loaded.TryGetValue(choice.ModelFile, out model!);
-            model ??= AsrModel.Load(choice.ModelPath);
-            SileroVad vad = SileroVad.Load(ModelAutoSelect.RequireFile(dir, ModelAutoSelect.VadFile));
+            if (model is null)
+            {
+                string modelPath = ModelStore.Ensure(choice.ModelFile, DownloadProgress);
+                choice = choice with { ResolvedModelPath = modelPath };
+                model = AsrModel.Load(modelPath);
+                lock (_loaded) _loaded[choice.ModelFile] = model;
+            }
+            SileroVad vad = SileroVad.Load(ModelStore.Ensure(ModelAutoSelect.VadFile, DownloadProgress));
             return new DetectionOutcome(choice, null, model, vad);
         });
         if (force) _nextDetectAt = int.MaxValue;

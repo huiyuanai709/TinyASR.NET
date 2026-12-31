@@ -7,10 +7,10 @@ static int Usage()
 {
     Console.Error.WriteLine("usage:");
     Console.Error.WriteLine("  TinyAsr.Cli <audio.wav> [lang] [--beam N]");
-    Console.Error.WriteLine("      detects the language with tinylid and picks the bundled model automatically");
+    Console.Error.WriteLine("      detects the language with tinylid and picks the matching model automatically");
     Console.Error.WriteLine("  TinyAsr.Cli <model.tzf[.gz]> <audio.wav> [lang] [--beam N]");
     Console.Error.WriteLine("  TinyAsr.Cli --session <audio.wav> [lang] [--beam N]");
-    Console.Error.WriteLine("      streaming session with automatic model selection and the bundled Silero VAD");
+    Console.Error.WriteLine("      streaming session with automatic model selection and the Silero VAD");
     Console.Error.WriteLine("  TinyAsr.Cli --session <model.tzf[.gz]> <vad.onnx[.gz]> <audio.wav> [lang] [--beam N]");
     return 1;
 }
@@ -24,11 +24,28 @@ static bool IsVadPath(string p)
     || p.EndsWith(".onnx.gz", StringComparison.OrdinalIgnoreCase);
 
 // Detects the language and returns the model path and language code to use.
+static void ReportDownload(ModelDownloadProgress p)
+{
+    // Progress goes to stderr so stdout stays the transcript.
+    if (p.Stage == "progress")
+    {
+        if (Console.IsErrorRedirected) return;
+        Console.Error.Write("\r" + ModelStore.Describe(p) + "   ");
+        return;
+    }
+    if (!Console.IsErrorRedirected) Console.Error.Write("\r" + new string(' ', 100) + "\r");
+    Console.Error.WriteLine(ModelStore.Describe(p));
+}
+
 static (string ModelPath, string Lang)? AutoSelect(string wavPath, string requestedLang)
 {
-    string dir = ModelAutoSelect.RequireModelsDirectory();
+    // tinylid comes from a local models/ folder, the cache, or a download.
+    string lidPath = ModelStore.Ensure(ModelAutoSelect.LidFile, ReportDownload);
+    string dir = Path.GetDirectoryName(lidPath)!;
     float[] audio = WavReader.ReadMono16k(wavPath);
-    AutoModelChoice choice = ModelAutoSelect.Detect(audio, dir);
+    AutoModelChoice choice = ModelAutoSelect.Detect(TinyAsr.Lid.LidModel.Load(lidPath), audio, dir);
+    string modelPath = ModelStore.Ensure(choice.ModelFile, ReportDownload);
+    choice = choice with { ResolvedModelPath = modelPath };
     string lang = requestedLang.Length > 0 ? requestedLang : choice.LanguageCode;
     Console.WriteLine($"detected language: {choice.DetectedLanguage} (confidence {choice.Confidence:F3})");
     Console.WriteLine($"chosen model: {choice.ModelPath} (lang={lang})");
@@ -69,7 +86,7 @@ if (positional[0] == "--session")
         if (picked is null) return 2;
         modelPath = picked.Value.ModelPath;
         lang = picked.Value.Lang;
-        vadPath = ModelAutoSelect.RequireFile(ModelAutoSelect.RequireModelsDirectory(), ModelAutoSelect.VadFile);
+        vadPath = ModelStore.Ensure(ModelAutoSelect.VadFile, ReportDownload);
     }
     else return Usage();
 

@@ -1,5 +1,6 @@
 using Avalonia;
 using TinyAsr.Audio;
+using TinyAsr.Model;
 
 namespace TinyAsr.App;
 
@@ -39,7 +40,10 @@ internal static class HeadlessWav
             if (args[i] == "--chunk-ms" && int.TryParse(args[i + 1], out int c) && c > 0) chunkMs = c;
 
         float[] audio = WavReader.ReadMono16k(args[1]);
-        var live = new LiveTranscriber();
+        var live = new LiveTranscriber
+        {
+            DownloadProgress = p => Console.Error.WriteLine(ModelStore.Describe(p)),
+        };
         Console.WriteLine("models: " + live.Prepare());
         // --realtime paces the chunks like a microphone, and event times are then wall time too.
         bool realtime = args.Contains("--realtime");

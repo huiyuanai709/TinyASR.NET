@@ -8,9 +8,11 @@ public sealed record AutoModelChoice(
     float Confidence,
     string ModelFile,
     string LanguageCode,
-    string ModelsDirectory)
+    string ModelsDirectory,
+    string? ResolvedModelPath = null)
 {
-    public string ModelPath => Path.Combine(ModelsDirectory, ModelFile);
+    /// <summary>Full path of the model file (local models/ or the download cache).</summary>
+    public string ModelPath => ResolvedModelPath ?? Path.Combine(ModelsDirectory, ModelFile);
 }
 
 /// <summary>Thrown when the spoken language cannot be mapped to a bundled model.</summary>
@@ -152,7 +154,7 @@ public static class ModelAutoSelect
             throw new AutoModelException(
                 $"Detected language '{lang}' (confidence {prob:F2}) is not supported by the bundled models (zh, en, es, it, pt, yue, ja). Pass a model explicitly.");
 
-        RequireFile(modelsDirectory, modelFile);
+        // The model file may not be present yet; callers obtain it with ModelStore.Ensure.
         return new AutoModelChoice(lang, prob, modelFile, languageCode, modelsDirectory);
     }
 }

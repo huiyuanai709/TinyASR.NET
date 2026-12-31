@@ -1,7 +1,7 @@
 name: Native AOT packages
 
 # Builds the TinyAsr.Cli and TinyAsr.App (Avalonia desktop client) Native AOT
-# binaries for each package, with the bundled models in models/.
+# binaries for each package. Models are not packaged; the programs download them on first use.
 # x64 packages are AVX2 for broad compatibility.
 #
 # Runs on demand and on v* tags. A GitHub Release is created only for v* tags.
@@ -195,27 +195,12 @@ jobs:
           find "$stage" -type f \( -name '*.pdb' -o -name '*.dbg' -o -name '*.dwarf' \) -print -delete
           find "$stage" -type d -name '*.dSYM' -prune -print -exec rm -rf {} +
           cp LICENSE README.md THIRD-PARTY-NOTICES.md "$stage"/
-          # Models are committed in the repository. Copy them from the checkout.
-          # packaging/models.sha256 pins size-independent content hashes.
-          for f in models/zh.tzf.gz models/en-es-it-pt.tzf.gz models/yue.tzf.gz models/ja.tzf.gz \
-                   models/silero_vad.onnx.gz models/tinylid.bin.gz models/tinypar.tpar.gz; do
-            if [ -L "$f" ] || [ ! -f "$f" ]; then
-              echo "missing committed model file: $f" >&2
-              exit 1
-            fi
-            gzip -t "$f"
-          done
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum -c packaging/models.sha256
-          else
-            shasum -a 256 -c packaging/models.sha256
-          fi
-          mkdir -p "$stage/models"
-          cp models/zh.tzf.gz models/en-es-it-pt.tzf.gz models/yue.tzf.gz models/ja.tzf.gz \
-             models/silero_vad.onnx.gz models/tinylid.bin.gz models/tinypar.tpar.gz "$stage/models/"
+          # Models are committed in the repository but are not shipped in the packages.
+          # The programs download missing models on first use and cache them.
+          # packaging/models.sha256 pins the hashes the programs check downloads against.
           # macOS asks for microphone permission only for app bundles that carry
           # NSMicrophoneUsageDescription, so ship the desktop client as TinyASRLive.app.
-          # The models directory is found by walking up from Contents/MacOS.
+          # A local models directory, if the user adds one, is found by walking up from Contents/MacOS.
           if [ "${{ runner.os }}" = "macOS" ]; then
             mkdir -p "$stage/TinyASRLive.app/Contents/MacOS"
             mv "$stage/TinyAsr.App" "$stage/TinyASRLive.app/Contents/MacOS/"
@@ -239,10 +224,10 @@ jobs:
           "$py" -m zipfile -e "dist/tinyasr-$SKU.zip" artifacts/check
           listing="$(cd artifacts/check && find . -type f | sed 's|^\./||' | sort)"
           echo "$listing"
-          for name in zh.tzf.gz en-es-it-pt.tzf.gz yue.tzf.gz ja.tzf.gz silero_vad.onnx.gz tinylid.bin.gz tinypar.tpar.gz; do
-            printf '%s\n' "$listing" | grep -qx "tinyasr-$SKU/models/$name" || { echo "package is missing models/$name" >&2; exit 1; }
-            cmp "models/$name" "artifacts/check/tinyasr-$SKU/models/$name"
-          done
+          if printf '%s\n' "$listing" | grep -Eq '(^|/)models/|\.(tzf|onnx|bin|tpar)\.gz$'; then
+            echo "package must not contain models" >&2
+            exit 1
+          fi
 
       - name: Smoke automatic model selection from the package
         shell: bash
@@ -251,7 +236,15 @@ jobs:
           RID: ${{ matrix.rid }}
         run: |
           set -euo pipefail
-          root="artifacts/check/tinyasr-$SKU"
+          root="$GITHUB_WORKSPACE/artifacts/check/tinyasr-$SKU"
+          # Copy the package outside the checkout and run from another directory, so the
+          # committed models/ in the repository cannot be found by walking parent folders.
+          # Missing models must then be downloaded into the cache.
+          rm -rf "$RUNNER_TEMP/tinyasr-pkg" "$RUNNER_TEMP/tinyasr-cache"
+          mkdir -p "$RUNNER_TEMP/tinyasr-pkg"
+          cp -R "$root" "$RUNNER_TEMP/tinyasr-pkg/"
+          root="$RUNNER_TEMP/tinyasr-pkg/tinyasr-$SKU"
+          export TINYASR_CACHE="$RUNNER_TEMP/tinyasr-cache"
           if [ "$RID" = "win-x64" ]; then
             cli="$root/TinyAsr.Cli.exe"; app="$root/TinyAsr.App.exe"
           elif [ "${{ runner.os }}" = "macOS" ]; then
@@ -260,12 +253,10 @@ jobs:
             cli="$root/TinyAsr.Cli"; app="$root/TinyAsr.App"
           fi
           chmod +x "$cli" "$app" || true
-          # Run from another directory so the models must be found next to the executable.
           work="$RUNNER_TEMP/tinyasr-smoke"
           rm -rf "$work" && mkdir -p "$work"
-          for f in zh16 en16 yue16 ja16; do cp "testdata/$f.wav" "$work/"; done
+          for f in zh16 en16 yue16 ja16; do cp "$GITHUB_WORKSPACE/testdata/$f.wav" "$work/"; done
           cd "$work"
-          cli="$GITHUB_WORKSPACE/$cli"; app="$GITHUB_WORKSPACE/$app"
           expected_text() {
             case "$1" in
               zh16) printf '%s' "不要问你的国家能为你做什么，而要问你能为你的国家做什么。" ;;
@@ -285,6 +276,20 @@ jobs:
           # A Windows GUI binary may not attach to the console, so check the exit code.
           "$app" --transcribe-wav zh16.wav
           "$app" --transcribe-wav ja16.wav
+          echo "cache after smoke:"
+          ls -la "$TINYASR_CACHE"
+          for name in tinylid.bin.gz silero_vad.onnx.gz zh.tzf.gz en-es-it-pt.tzf.gz yue.tzf.gz ja.tzf.gz; do
+            test -f "$TINYASR_CACHE/$name" || { echo "expected $name to be downloaded into the cache" >&2; exit 1; }
+          done
+          if [ -e "$TINYASR_CACHE/tinypar.tpar.gz" ]; then
+            echo "tinypar should not be downloaded when it is not used" >&2
+            exit 1
+          fi
+          if find "$TINYASR_CACHE" -name '*.partial' | grep -q .; then
+            echo "partial download left in cache" >&2
+            exit 1
+          fi
+          (cd "$TINYASR_CACHE" && for f in *.gz; do grep " models/$f$" "$GITHUB_WORKSPACE/packaging/models.sha256" | sed 's| models/| |'; done > expected.sha256 && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c expected.sha256; else shasum -a 256 -c expected.sha256; fi && rm expected.sha256)
 
       - uses: actions/upload-artifact@v4
         with:

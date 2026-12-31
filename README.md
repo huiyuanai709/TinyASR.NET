@@ -30,7 +30,7 @@ Remaining gaps:
 
 ## Models
 
-The compressed models are committed in [`models/`](models/) and are included in every Native AOT package:
+The compressed models are committed in [`models/`](models/). Native AOT packages do **not** include them; the programs download the models they need on first use and cache them.
 
 | File | Purpose |
 | --- | --- |
@@ -42,7 +42,46 @@ The compressed models are committed in [`models/`](models/) and are included in 
 | `models/tinylid.bin.gz` | tinylid spoken-language identification |
 | `models/tinypar.tpar.gz` | tinypar paragraph model |
 
-They come from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr/tree/main/models). The CLI and the desktop client look for `models/` next to the executable first, then in the current directory and its parents.
+They come from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr/tree/main/models).
+
+### Where models are found
+
+For each required file, the CLI and the desktop client look in this order:
+
+1. A local `models/` directory next to the executable or one of its parent directories, then under the current directory or one of its parents. An existing installation that already has `models/` keeps working offline.
+2. The per-user cache directory.
+3. A download into the cache. The download is written to a temporary `.partial` file and is moved into place only after its SHA-256 matches [`packaging/models.sha256`](packaging/models.sha256). A failed or mismatched download is deleted, and the next source is tried.
+
+Only the files needed for the current run are downloaded:
+
+- Automatic language selection downloads `tinylid.bin.gz` first. The desktop client also downloads `silero_vad.onnx.gz` and the default Chinese model `zh.tzf.gz` at startup, so recognition can start immediately.
+- After the language is detected, the matching language model is downloaded if it is not already present (about 30-38 MiB).
+- `silero_vad.onnx.gz` is also downloaded for `--session` with automatic model selection.
+- `tinypar.tpar.gz` is not downloaded automatically, because the CLI and the desktop client do not use it.
+- Passing an explicit model path does not download anything.
+
+Download sources, tried in order:
+
+1. `https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/<file>`
+2. `https://raw.githubusercontent.com/huiyuanai709/TinyASR.NET/main/models/<file>`
+3. `https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/<file>`
+
+The Hugging Face copies of `zh.tzf.gz`, `tinylid.bin.gz` and `tinypar.tpar.gz` currently differ from the pinned hashes, so those files are rejected from that source and are taken from GitHub instead.
+
+Cache directory:
+
+| OS | Cache directory |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\TinyASR\models` |
+| macOS | `~/Library/Caches/TinyASR/models` |
+| Linux | `$XDG_CACHE_HOME/tinyasr/models`, or `~/.cache/tinyasr/models` |
+
+Environment variables:
+
+- `TINYASR_CACHE`: use this directory instead of the default cache.
+- `TINYASR_MODEL_URL`: download from this base URL only (the file name is appended), for example a mirror.
+
+The CLI prints download progress to stderr. The desktop client shows it in the status line, and loads models off the UI thread so the window stays responsive. If a model is missing locally and cannot be downloaded, the program reports which file failed, the sources tried, and the cache directory.
 
 ## Library
 
@@ -66,14 +105,14 @@ Audio must be **16 kHz mono PCM WAV (s16)**.
 
 ## CLI
 
-Without a model argument, the CLI detects the spoken language with tinylid and picks the matching bundled model. It prints the detected language, the confidence, and the chosen model. If the language is `other`/`nospeech`, unsupported (anything other than zh, en, es, it, pt, yue, ja), or below confidence 0.5, it exits with code 2 and an error instead of guessing.
+Without a model argument, the CLI detects the spoken language with tinylid and picks the matching model. It prints the detected language, the confidence, and the chosen model. If the language is `other`/`nospeech`, unsupported (anything other than zh, en, es, it, pt, yue, ja), or below confidence 0.5, it exits with code 2 and an error instead of guessing.
 
 ```bash
 # automatic model selection (beam defaults to 4)
 TinyAsr.Cli audio.wav
 TinyAsr.Cli audio.wav --beam 1
 
-# streaming session, automatic model selection and bundled Silero VAD
+# streaming session, automatic model selection and Silero VAD
 TinyAsr.Cli --session audio.wav
 
 # explicit model (unchanged)
@@ -111,7 +150,7 @@ The [Native AOT packages](.github/workflows/native-aot.yml) workflow builds self
 | `tinyasr-osx-arm64` | macOS, Apple Silicon | Apple Silicon |
 | `tinyasr-osx-x64-avx2` | macOS, Intel | AVX2 |
 
-The x64 packages are Native AOT builds for AVX2, which runs on any x64 CPU with AVX2. Each package contains the `TinyAsr.Cli` command-line tool, the `TinyAsr.App` desktop client (`TinyASRLive.app` on macOS) with its SkiaSharp/HarfBuzz native libraries, and the bundled `models/` directory, so neither program needs a model argument.
+The x64 packages are Native AOT builds for AVX2, which runs on any x64 CPU with AVX2. Each package contains the `TinyAsr.Cli` command-line tool, the `TinyAsr.App` desktop client (`TinyASRLive.app` on macOS) with its SkiaSharp/HarfBuzz native libraries, and no models. Neither program needs a model argument: missing models are downloaded on first use (see [Models](#models)).
 
 ```bash
 unzip tinyasr-linux-x64-avx2.zip
