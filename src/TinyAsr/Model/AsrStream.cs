@@ -121,12 +121,14 @@ public sealed class AsrStream
             int outStep = Math.Max(_m.ChunkSize / 2, 1);
             int take = Math.Min(outStep, te);
             if (take == 0) return [];
-            int encDim = enc.Length / Math.Max(te, 1);
+            int encDim = _m.EncoderDim;
             int off = (te - take) * encDim;
             float[] slice = new float[take * encDim];
             Array.Copy(enc, off, slice, 0, slice.Length);
             uint frame0 = (uint)(_chunks * outStep);
-            return _m.GreedyStream(slice, take, _lang, _dec, frame0);
+            var emitted = _m.GreedyStream(slice, take, _lang, _dec, frame0);
+            if (enc.Length > 0) BufPool.Return(enc);
+            return emitted;
         }
 
         var (x, tc) = _m.Embed.Convs(feats, win, pad: 0);

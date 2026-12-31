@@ -21,15 +21,18 @@ sealed class Lstm
         float[] gates = Ih.ApplyPooled(x.AsSpan(0, Ih.K), 1);
         float[] hh = Hh.ApplyPooled(h.AsSpan(0, Hh.K), 1);
         SimdOps.AddScaled(gates.AsSpan(0, 4 * H), hh.AsSpan(0, 4 * H), 1f);
+        SimdOps.SigmoidInPlace(gates.AsSpan(0, H));
+        SimdOps.SigmoidInPlace(gates.AsSpan(H, H));
+        SimdOps.TanhInPlace(gates.AsSpan(2 * H, H));
+        SimdOps.SigmoidInPlace(gates.AsSpan(3 * H, H));
         for (int i = 0; i < H; i++)
-        {
-            float iG = Acts.Sigmoid(gates[i]);
-            float fG = Acts.Sigmoid(gates[H + i]);
-            float gG = MathF.Tanh(gates[2 * H + i]);
-            float oG = Acts.Sigmoid(gates[3 * H + i]);
-            c[i] = fG * c[i] + iG * gG;
-            h[i] = oG * MathF.Tanh(c[i]);
-        }
+            c[i] = gates[H + i] * c[i] + gates[i] * gates[2 * H + i];
+        float[] ctBuf = BufPool.Rent(H);
+        Span<float> ct = ctBuf.AsSpan(0, H);
+        c.AsSpan(0, H).CopyTo(ct);
+        SimdOps.TanhInPlace(ct);
+        SimdOps.Multiply(h.AsSpan(0, H), gates.AsSpan(3 * H, H), ct);
+        BufPool.Return(ctBuf);
         BufPool.Return(gates);
         BufPool.Return(hh);
     }
@@ -43,6 +46,7 @@ sealed class DecodingState
     public float[] C { get; set; } = [];
     public int Lang { get; set; }
     public int Skip { get; set; }
+    public bool OutPooled { get; set; }
     public int Run { get; set; }
 
     DecodingState() { }
@@ -56,6 +60,7 @@ sealed class DecodingState
         C = new float[n];
         if (n > 0) m.LstmStepBlank(H, C);
         Out = m.InitDecoderOut(Ctx, H, lang);
+        OutPooled = true;
     }
 
     public DecodingState Clone()

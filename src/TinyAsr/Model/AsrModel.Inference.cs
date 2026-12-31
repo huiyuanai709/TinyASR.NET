@@ -35,6 +35,7 @@ public sealed partial class AsrModel
     internal int ChunkSize => _chunk;
     internal bool IsZapformer => _zap is not null;
     internal Embed Embed => _embed;
+    internal int EncoderDim => _joinerEnc.K;
     internal IReadOnlyList<Stack> Stacks => _stacks;
     internal float[] OutDownWeights => _outDown;
     internal float[] LangVecAt(int lang) => _langVec[lang];
@@ -50,7 +51,7 @@ public sealed partial class AsrModel
         var (enc, te) = EncodeFull(feats, nFeat, lang);
         BufPool.Return(feats);
         var toks = Search(enc, te, lang, beam, ctx);
-        if (_zap is null) BufPool.Return(enc);
+        if (enc.Length > 0) BufPool.Return(enc);
         return toks;
     }
 
@@ -66,7 +67,7 @@ public sealed partial class AsrModel
         var (enc, te) = EncodeFull(feats, nFeat, lang);
         BufPool.Return(feats);
         var head = HeadOn(enc, te, lang);
-        if (_zap is null && enc.Length > 0) BufPool.Return(enc);
+        if (enc.Length > 0) BufPool.Return(enc);
         return head;
     }
 
@@ -306,7 +307,11 @@ public sealed partial class AsrModel
             _lstm.Step(emb, dec.H, dec.C);
             BufPool.Return(emb);
         }
+        float[] prev = dec.Out;
+        bool prevPooled = dec.OutPooled;
         dec.Out = DecoderOut(dec.Ctx, dec.H, dec.Lang);
+        dec.OutPooled = true;
+        if (prevPooled) BufPool.Return(prev);
     }
 
     float[] EmbRow(uint id)
@@ -400,7 +405,7 @@ public sealed partial class AsrModel
             BufPool.Return(p);
         }
         if (lang < _langDec.Count) TensorUtil.Add(y.AsSpan(0, d), _langDec[lang]);
-        float[] outv = _joinerDec.Apply(y.AsSpan(0, d), 1);
+        float[] outv = _joinerDec.ApplyPooled(y.AsSpan(0, d), 1);
         BufPool.Return(y);
         return outv;
     }
@@ -417,17 +422,11 @@ public sealed partial class AsrModel
 
     internal float[] InitDecoderOut(List<uint> ctx, float[] h, int lang) => DecoderOut(ctx, h, lang);
 
-    static float LogSumExp(ReadOnlySpan<float> logit, float m)
-    {
-        float s = 0;
-        for (int i = 0; i < logit.Length; i++) s += MathF.Exp(logit[i] - m);
-        return m + MathF.Log(s);
-    }
+    static float LogSumExp(ReadOnlySpan<float> logit, float m) => LogSumExpSpan(logit, m);
 
     static float LogSumExpSpan(ReadOnlySpan<float> logit, float m)
     {
-        float s = 0;
-        for (int i = 0; i < logit.Length; i++) s += MathF.Exp(logit[i] - m);
+        float s = SimdOps.SumExpShifted(logit, m);
         return m + MathF.Log(s);
     }
 
@@ -449,7 +448,7 @@ public sealed partial class AsrModel
             }
         }
         for (; c < n; c++) h[c] = ep[c] + dec[c];
-        for (c = 0; c < n; c++) h[c] = MathF.Tanh(h[c]);
+        SimdOps.TanhInPlace(h);
     }
 
     float[] JointRows(float[] ep, int i, List<Hyp> hyps)

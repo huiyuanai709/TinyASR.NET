@@ -443,4 +443,55 @@ public static class SimdOps
             dst[i] = src[i] * MathF.Tanh(tanhSrc[i]);
     }
 
+    /// <summary>In-place tanh using the same stable exp form as MulTanh.</summary>
+    public static void TanhInPlace(Span<float> x)
+    {
+        int n = x.Length;
+        int i = 0;
+        if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> two = Vector256.Create(2f);
+            Vector256<float> one = Vector256.Create(1f);
+            Vector256<float> lim = Vector256.Create(9f);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float d = ref Unsafe.Add(ref xr, i);
+                Vector256<float> v = Vector256.LoadUnsafe(ref d);
+                Vector256<float> ax = Vector256.Min(Vector256.Abs(v), lim);
+                Vector256<float> e = Vector256.Exp(Avx.Multiply(two, ax));
+                Vector256<float> th = Avx.Divide(Avx.Subtract(e, one), Avx.Add(e, one));
+                Vector256<float> sign = Vector256.ConditionalSelect(
+                    Vector256.LessThan(v, Vector256<float>.Zero),
+                    Vector256.Create(-1f),
+                    one);
+                Avx.Multiply(th, sign).StoreUnsafe(ref d);
+            }
+        }
+        for (; i < n; i++)
+            x[i] = MathF.Tanh(x[i]);
+    }
+
+
+    public static float SumExpShifted(ReadOnlySpan<float> x, float m)
+    {
+        int n = x.Length;
+        int i = 0;
+        float s = 0;
+        if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> mv = Vector256.Create(m);
+            Vector256<float> acc = Vector256<float>.Zero;
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+            {
+                Vector256<float> v = Vector256.LoadUnsafe(ref Unsafe.Add(ref xr, i));
+                acc = Avx.Add(acc, Vector256.Exp(Avx.Subtract(v, mv)));
+            }
+            s = Vector256.Sum(acc);
+        }
+        for (; i < n; i++) s += MathF.Exp(x[i] - m);
+        return s;
+    }
+
 }

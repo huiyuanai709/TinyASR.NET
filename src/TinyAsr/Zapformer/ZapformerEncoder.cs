@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Buffers;
 using TinyAsr.Kernels;
 using TinyAsr.Tzf;
@@ -126,9 +128,12 @@ public sealed class ZapEncoder
         int tPad = ((tc + _dsMax - 1) / _dsMax) * _dsMax;
         if (tPad > tc)
         {
-            Array.Resize(ref e, tPad * D0);
+            float[] padded = BufPool.Rent(tPad * D0);
+            e.AsSpan(0, tc * D0).CopyTo(padded);
             for (int i = tc; i < tPad; i++)
-                Array.Copy(e, (tc - 1) * D0, e, i * D0, D0);
+                e.AsSpan((tc - 1) * D0, D0).CopyTo(padded.AsSpan(i * D0, D0));
+            BufPool.Return(e);
+            e = padded;
         }
 
         int leftChunks = chunkSize > 0 ? leftFrames / chunkSize : 0;
@@ -136,9 +141,7 @@ public sealed class ZapEncoder
             st.Forward(e, tPad, D0, chunkSize, leftChunks);
 
         int tOut = (tc + _outDs - 1) / _outDs;
-        if (e.Length > tOut * EncDim)
-            Array.Resize(ref e, tOut * EncDim);
-        _outNorm.Apply(e, EncDim);
+        _outNorm.Apply(e.AsSpan(0, tOut * EncDim), EncDim);
         return (e, tOut);
     }
 }
@@ -304,8 +307,8 @@ sealed class ZapEmbed
             zb.AsSpan(0, row).CopyTo(z.AsSpan(i * row, row));
         }
 
-        float[] output = _out.Apply(z.AsSpan(0, tc * row), tc);
-        for (int i = 0; i < output.Length; i++) output[i] *= 0.15f;
+        float[] output = _out.ApplyPooled(z.AsSpan(0, tc * row), tc);
+        SimdOps.ScaleInPlace(output.AsSpan(0, tc * _out.N), 0.15f);
         BufPool.Return(z);
         BufPool.Return(y);
         BufPool.Return(h);
@@ -550,9 +553,7 @@ sealed class ZapAttn
                 Acts.GemmAttnQkInto(qh.AsSpan(0, t * qd), t, qkp, t, qd, qkpDim, qdim + hi * qd, scores.AsSpan(0, t * t));
 
                 int rwbOff = hi * pd * nLags;
-                for (int r = 0; r < pd; r++)
-                    for (int c = 0; c < nLags; c++)
-                        rwbCols[c * pd + r] = rwb[rwbOff + r * nLags + c];
+                ZapTranspose.TransposeRows(rwb.AsSpan(rwbOff, pd * nLags), rwbCols.AsSpan(0, nLags * pd), pd, nLags);
                 Gemm.MultiplyAT(ph.AsSpan(0, t * pd), rwbCols.AsSpan(0, nLags * pd), posAll.AsSpan(0, t * nLags), t, pd, nLags, null);
 
                 for (int i = 0; i < t; i++)
@@ -773,5 +774,80 @@ sealed class ZapStack
             }
         }
         return basis;
+    }
+}
+
+static class ZapTranspose
+{
+    public static void TransposeRows(ReadOnlySpan<float> src, Span<float> dst, int rows, int cols)
+    {
+        int r = 0;
+        if (System.Runtime.Intrinsics.X86.Avx.IsSupported)
+        {
+            for (; r <= rows - 8; r += 8)
+            {
+                int c = 0;
+                for (; c <= cols - 8; c += 8)
+                    Transpose8x8(src, dst, rows, cols, r, c);
+                for (; c < cols; c++)
+                    for (int rr = 0; rr < 8; rr++)
+                        dst[c * rows + r + rr] = src[(r + rr) * cols + c];
+            }
+        }
+        for (; r < rows; r++)
+        {
+            ReadOnlySpan<float> row = src.Slice(r * cols, cols);
+            for (int c = 0; c < cols; c++)
+                dst[c * rows + r] = row[c];
+        }
+    }
+
+    static void Transpose8x8(ReadOnlySpan<float> src, Span<float> dst, int rows, int cols, int r0, int c0)
+    {
+        var r0v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src), (nuint)(r0 * cols + c0));
+        var r1v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src), (nuint)((r0 + 1) * cols + c0));
+        var r2v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src), (nuint)((r0 + 2) * cols + c0));
+        var r3v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src), (nuint)((r0 + 3) * cols + c0));
+        var r4v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src), (nuint)((r0 + 4) * cols + c0));
+        var r5v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src), (nuint)((r0 + 5) * cols + c0));
+        var r6v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src), (nuint)((r0 + 6) * cols + c0));
+        var r7v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src), (nuint)((r0 + 7) * cols + c0));
+
+        var t0 = System.Runtime.Intrinsics.X86.Avx.UnpackLow(r0v, r1v);
+        var t1 = System.Runtime.Intrinsics.X86.Avx.UnpackHigh(r0v, r1v);
+        var t2 = System.Runtime.Intrinsics.X86.Avx.UnpackLow(r2v, r3v);
+        var t3 = System.Runtime.Intrinsics.X86.Avx.UnpackHigh(r2v, r3v);
+        var t4 = System.Runtime.Intrinsics.X86.Avx.UnpackLow(r4v, r5v);
+        var t5 = System.Runtime.Intrinsics.X86.Avx.UnpackHigh(r4v, r5v);
+        var t6 = System.Runtime.Intrinsics.X86.Avx.UnpackLow(r6v, r7v);
+        var t7 = System.Runtime.Intrinsics.X86.Avx.UnpackHigh(r6v, r7v);
+
+        var s0 = System.Runtime.Intrinsics.X86.Avx.Shuffle(t0, t2, 0x44);
+        var s1 = System.Runtime.Intrinsics.X86.Avx.Shuffle(t0, t2, 0xEE);
+        var s2 = System.Runtime.Intrinsics.X86.Avx.Shuffle(t1, t3, 0x44);
+        var s3 = System.Runtime.Intrinsics.X86.Avx.Shuffle(t1, t3, 0xEE);
+        var s4 = System.Runtime.Intrinsics.X86.Avx.Shuffle(t4, t6, 0x44);
+        var s5 = System.Runtime.Intrinsics.X86.Avx.Shuffle(t4, t6, 0xEE);
+        var s6 = System.Runtime.Intrinsics.X86.Avx.Shuffle(t5, t7, 0x44);
+        var s7 = System.Runtime.Intrinsics.X86.Avx.Shuffle(t5, t7, 0xEE);
+
+        var o0 = System.Runtime.Intrinsics.X86.Avx.Permute2x128(s0, s4, 0x20);
+        var o1 = System.Runtime.Intrinsics.X86.Avx.Permute2x128(s1, s5, 0x20);
+        var o2 = System.Runtime.Intrinsics.X86.Avx.Permute2x128(s2, s6, 0x20);
+        var o3 = System.Runtime.Intrinsics.X86.Avx.Permute2x128(s3, s7, 0x20);
+        var o4 = System.Runtime.Intrinsics.X86.Avx.Permute2x128(s0, s4, 0x31);
+        var o5 = System.Runtime.Intrinsics.X86.Avx.Permute2x128(s1, s5, 0x31);
+        var o6 = System.Runtime.Intrinsics.X86.Avx.Permute2x128(s2, s6, 0x31);
+        var o7 = System.Runtime.Intrinsics.X86.Avx.Permute2x128(s3, s7, 0x31);
+
+        ref float d = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dst);
+        o0.StoreUnsafe(ref d, (nuint)(c0 * rows + r0));
+        o1.StoreUnsafe(ref d, (nuint)((c0 + 1) * rows + r0));
+        o2.StoreUnsafe(ref d, (nuint)((c0 + 2) * rows + r0));
+        o3.StoreUnsafe(ref d, (nuint)((c0 + 3) * rows + r0));
+        o4.StoreUnsafe(ref d, (nuint)((c0 + 4) * rows + r0));
+        o5.StoreUnsafe(ref d, (nuint)((c0 + 5) * rows + r0));
+        o6.StoreUnsafe(ref d, (nuint)((c0 + 6) * rows + r0));
+        o7.StoreUnsafe(ref d, (nuint)((c0 + 7) * rows + r0));
     }
 }
