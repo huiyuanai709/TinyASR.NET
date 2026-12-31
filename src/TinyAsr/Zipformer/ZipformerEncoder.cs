@@ -41,14 +41,14 @@ sealed class LayerState
     }
 
     /// <summary>Prepend cache, return full sequence, keep last cache.Length of the result in cache.</summary>
-    public static float[] CatCache(float[]? cache, float[] neu)
+    public static float[] CatCache(float[]? cache, float[] neu, int neuLen)
     {
         if (cache is null || cache.Length == 0) return neu;
         int keep = cache.Length;
-        float[] all = new float[keep + neu.Length];
+        float[] all = BufPool.Rent(keep + neuLen);
         Array.Copy(cache, 0, all, 0, keep);
-        Array.Copy(neu, 0, all, keep, neu.Length);
-        Array.Copy(all, all.Length - keep, cache, 0, keep);
+        Array.Copy(neu, 0, all, keep, neuLen);
+        Array.Copy(all, keep + neuLen - keep, cache, 0, keep);
         return all;
     }
 }
@@ -59,11 +59,18 @@ sealed class FeedForward
     public FeedForward(Linear inp, Linear output) { _inp = inp; _out = output; }
     public void AddTo(Span<float> x, int t)
     {
-        int k = x.Length / t;
-        float[] h = _inp.Apply(x, t);
-        Acts.SwooshL(h);
-        float[] o = _out.Apply(h, t);
-        TensorUtil.Add(x, o);
+        float[] h = _inp.ApplyPooled(x, t);
+        Acts.SwooshL(h.AsSpan(0, t * _inp.N));
+        float[] o = _out.ApplyPooled(h.AsSpan(0, t * _inp.N), t);
+        try
+        {
+            TensorUtil.Add(x, o.AsSpan(0, t * _out.N));
+        }
+        finally
+        {
+            BufPool.Return(h);
+            BufPool.Return(o);
+        }
     }
 }
 
@@ -79,17 +86,17 @@ sealed class AttnWeights
     public float[] Apply(ReadOnlySpan<float> x, int t, int left, ReadOnlySpan<bool> masked, ReadOnlySpan<float> pe, float[]? keyCache = null)
     {
         int h = Heads, qd = Qd, pd = Pd;
-        float[] y = _inProj.Apply(x, t);
-        int w = y.Length / t;
+        float[] y = _inProj.ApplyPooled(x, t);
+        int w = _inProj.N;
         int qdim = h * qd;
-        float[] k = new float[t * qdim];
+        float[] k = BufPool.Rent(t * qdim);
         for (int i = 0; i < t; i++)
             Array.Copy(y, i * w + qdim, k, i * qdim, qdim);
         int tk = left + t;
-        float[] keys = LayerState.CatCache(keyCache, k);
+        float[] keys = LayerState.CatCache(keyCache, k, t * qdim);
         int np = left + 2 * t - 1;
-        float[] p = _pos.Apply(pe, np);
-        float[] output = new float[h * t * tk];
+        float[] p = _pos.ApplyPooled(pe, np);
+        float[] output = BufPool.Rent(h * t * tk);
         for (int hh = 0; hh < h; hh++)
         {
             // content scores (SIMD dots)
@@ -115,27 +122,18 @@ sealed class AttnWeights
             for (int i = 0; i < t; i++)
             {
                 int row = hh * t * tk + i * tk;
-                float max = float.NegativeInfinity;
+                Span<float> srow = output.AsSpan(row, tk);
                 for (int j = 0; j < tk; j++)
                 {
-                    if (j < masked.Length && masked[j]) output[row + j] = float.NegativeInfinity;
-                    if (output[row + j] > max) max = output[row + j];
+                    if (j < masked.Length && masked[j]) srow[j] = float.NegativeInfinity;
                 }
-                if (float.IsNegativeInfinity(max)) max = 0;
-                float s = 0;
-                for (int j = 0; j < tk; j++)
-                {
-                    float e = MathF.Exp(output[row + j] - max);
-                    output[row + j] = e;
-                    s += e;
-                }
-                if (s > 0)
-                {
-                    float inv = 1f / s;
-                    for (int j = 0; j < tk; j++) output[row + j] *= inv;
-                }
+                SimdOps.SoftmaxInPlaceAllowAllMasked(srow);
             }
         }
+        BufPool.Return(y);
+        BufPool.Return(k);
+        if (!ReferenceEquals(keys, k)) BufPool.Return(keys);
+        BufPool.Return(p);
         return output;
     }
 }
@@ -149,9 +147,10 @@ sealed class SelfAttn
 
     public void AddTo(Span<float> x, int t, ReadOnlySpan<float> wts, int tk, float[]? cache = null)
     {
-        float[] v = LayerState.CatCache(cache, _inp.Apply(x, t));
+        float[] vin = _inp.ApplyPooled(x, t);
+        float[] v = LayerState.CatCache(cache, vin, t * _inp.N);
         int d = _inp.N / _heads;
-        float[] o = new float[t * _heads * d];
+        float[] o = BufPool.Rent(t * _heads * d);
         int vd = _inp.N;
         for (int hh = 0; hh < _heads; hh++)
         {
@@ -168,8 +167,12 @@ sealed class SelfAttn
                 }
             }
         }
-        float[] y = _out.Apply(o, t);
-        TensorUtil.Add(x, y);
+        float[] y = _out.ApplyPooled(o.AsSpan(0, t * _heads * d), t);
+        TensorUtil.Add(x, y.AsSpan(0, t * _out.N));
+        BufPool.Return(o);
+        BufPool.Return(y);
+        BufPool.Return(vin);
+        if (!ReferenceEquals(v, vin)) BufPool.Return(v);
     }
 }
 
@@ -183,16 +186,16 @@ sealed class NonlinAttn
     public void AddTo(Span<float> x, int t, ReadOnlySpan<float> wts, int tk, float[]? cache = null)
     {
         int hid = _hid;
-        float[] z = _inp.Apply(x, t);
-        float[] xsNew = new float[t * hid];
+        float[] z = _inp.ApplyPooled(x, t);
+        float[] xsNew = BufPool.Rent(t * hid);
         for (int i = 0; i < t; i++)
         {
             for (int c = 0; c < hid; c++)
                 xsNew[i * hid + c] = z[i * 3 * hid + hid + c] * Acts.Tanh(z[i * 3 * hid + c]);
         }
-        float[] xs = LayerState.CatCache(cache, xsNew);
+        float[] xs = LayerState.CatCache(cache, xsNew, t * hid);
         // weighted with head 0 over full (left+t) keys (SIMD axpy)
-        float[] o = new float[t * hid];
+        float[] o = BufPool.Rent(t * hid);
         for (int i = 0; i < t; i++)
         {
             Span<float> oi = o.AsSpan(i * hid, hid);
@@ -206,8 +209,13 @@ sealed class NonlinAttn
             for (int c = 0; c < hid; c++)
                 oi[c] *= z[i * 3 * hid + 2 * hid + c];
         }
-        float[] y = _out.Apply(o, t);
-        TensorUtil.Add(x, y);
+        float[] y = _out.ApplyPooled(o.AsSpan(0, t * hid), t);
+        TensorUtil.Add(x, y.AsSpan(0, t * _out.N));
+        BufPool.Return(z);
+        BufPool.Return(xsNew);
+        if (!ReferenceEquals(xs, xsNew)) BufPool.Return(xs);
+        BufPool.Return(o);
+        BufPool.Return(y);
     }
 }
 
@@ -233,7 +241,7 @@ sealed class ConvModule
         float[] pad = ArrayPool<float>.Shared.Rent((lp + t) * d);
         float[] yo = ArrayPool<float>.Shared.Rent(t * d);
         float[] btmp = ArrayPool<float>.Shared.Rent(d);
-        float[] z = _inp.Apply(x, t);
+        float[] z = _inp.ApplyPooled(x, t);
         try
         {
         for (int i = 0; i < t; i++)
@@ -276,11 +284,13 @@ sealed class ConvModule
             }
         }
         Acts.SwooshR(yo.AsSpan(0, t * d));
-        float[] y = _out.Apply(yo.AsSpan(0, t * d), t);
-        TensorUtil.Add(x, y);
+        float[] y = _out.ApplyPooled(yo.AsSpan(0, t * d), t);
+        TensorUtil.Add(x, y.AsSpan(0, t * _out.N));
+        BufPool.Return(y);
         }
         finally
         {
+            BufPool.Return(z);
             ArrayPool<float>.Shared.Return(g);
             ArrayPool<float>.Shared.Return(pad);
             ArrayPool<float>.Shared.Return(yo);
@@ -316,20 +326,29 @@ sealed class Layer
 
     public void Forward(float[] x, int t, int left, ReadOnlySpan<bool> masked, ReadOnlySpan<float> pe, LayerState? st = null)
     {
-        float[] orig = (float[])x.Clone();
+        float[] orig = BufPool.Rent(x.Length);
+        x.AsSpan().CopyTo(orig);
         int tk = left + t;
         float[] w = _attn.Apply(x, t, left, masked, pe, st?.Key);
-        _ff1.AddTo(x, t);
-        _nonlin.AddTo(x, t, w.AsSpan(0, t * tk), tk, st?.Nonlin);
-        _sa1.AddTo(x, t, w, tk, st?.Val1);
-        _conv1.AddTo(x, t, st?.Conv1);
-        _ff2.AddTo(x, t);
-        TensorUtil.Bypass(orig, x, _bypassMid);
-        _sa2.AddTo(x, t, w, tk, st?.Val2);
-        _conv2.AddTo(x, t, st?.Conv2);
-        _ff3.AddTo(x, t);
-        _norm.Apply(x);
-        TensorUtil.Bypass(orig, x, _bypass);
+        try
+        {
+            _ff1.AddTo(x, t);
+            _nonlin.AddTo(x, t, w.AsSpan(0, t * tk), tk, st?.Nonlin);
+            _sa1.AddTo(x, t, w, tk, st?.Val1);
+            _conv1.AddTo(x, t, st?.Conv1);
+            _ff2.AddTo(x, t);
+            TensorUtil.Bypass(orig.AsSpan(0, x.Length), x, _bypassMid);
+            _sa2.AddTo(x, t, w, tk, st?.Val2);
+            _conv2.AddTo(x, t, st?.Conv2);
+            _ff3.AddTo(x, t);
+            _norm.Apply(x);
+            TensorUtil.Bypass(orig.AsSpan(0, x.Length), x, _bypass);
+        }
+        finally
+        {
+            BufPool.Return(orig);
+            BufPool.Return(w);
+        }
     }
 }
 
@@ -354,26 +373,30 @@ sealed class Stack
             Run(Layers, x, t, left, masked, posDim, states);
             return;
         }
-        float[] orig = (float[])x.Clone();
+        float[] orig = BufPool.Rent(x.Length);
+        x.AsSpan().CopyTo(orig);
         var (y, dt) = Downsample(x, t, d, Down);
         bool[] m2 = new bool[left + dt];
         Array.Copy(masked, 0, m2, 0, left);
         Run(Layers, y, dt, left, m2, posDim, states);
-        float[] up = new float[t * d];
+        float[] up = BufPool.Rent(t * d);
         for (int i = 0; i < t; i++)
             Array.Copy(y, (i / Ds) * d, up, i * d, d);
-        TensorUtil.Bypass(orig, up, Combine);
-        Array.Copy(up, x, Math.Min(x.Length, up.Length));
+        TensorUtil.Bypass(orig.AsSpan(0, x.Length), up.AsSpan(0, t * d), Combine);
+        Array.Copy(up, x, Math.Min(x.Length, t * d));
+        BufPool.Return(up);
+        BufPool.Return(orig);
     }
 
     static void Run(List<Layer> layers, float[] x, int t, int left, bool[] masked, int posDim, LayerState[]? states)
     {
         int np = left + 2 * t - 1;
-        float[] pe = new float[np * posDim];
+        float[] pe = BufPool.Rent(np * posDim);
         for (int i = 0; i < np; i++)
             Acts.RelPe(i - (left + t - 1), posDim, pe.AsSpan(i * posDim, posDim));
         for (int i = 0; i < layers.Count; i++)
-            layers[i].Forward(x, t, left, masked, pe, states is null ? null : states[i]);
+            layers[i].Forward(x, t, left, masked, pe.AsSpan(0, np * posDim), states is null ? null : states[i]);
+        BufPool.Return(pe);
     }
 
     static (float[] y, int dt) Downsample(float[] x, int t, int d, float[] w)
@@ -435,7 +458,9 @@ sealed class Embed
     {
         var (rows, tc) = Convs(feats, t, pad: 3);
         float[] z = ConvNeXt(rows, tc + 6);
-        return (Finish(z, tc), tc);
+        var result = (Finish(z, tc), tc);
+        BufPool.Return(z);
+        return result;
     }
 
     /// <summary>Subsampling convs. pad=3 for full-context; pad=0 for streaming (cache supplies context).</summary>
@@ -475,8 +500,10 @@ sealed class Embed
     {
         int t = tIn - 6;
         int row = Fw * C3;
-        float[] z = new float[t * row];
-        float[] y = new float[row];
+        float[] z = BufPool.Rent(t * row);
+        float[] y = BufPool.Rent(row);
+        float[] h = BufPool.Rent(Fw * _pw1.N);
+        float[] zb = BufPool.Rent(Fw * _pw2.N);
         for (int i = 0; i < t; i++)
         {
             for (int f = 0; f < Fw; f++)
@@ -496,13 +523,16 @@ sealed class Embed
                     }
                 }
             }
-            float[] h = _pw1.Apply(y, Fw);
-            Acts.SwooshL(h);
-            float[] zb = _pw2.Apply(h, Fw);
+            _pw1.ApplyInto(y.AsSpan(0, row), Fw, h.AsSpan(0, Fw * _pw1.N));
+            Acts.SwooshL(h.AsSpan(0, Fw * _pw1.N));
+            _pw2.ApplyInto(h.AsSpan(0, Fw * _pw1.N), Fw, zb.AsSpan(0, row));
             ReadOnlySpan<float> skip = rows.AsSpan((3 + i) * row, row);
             for (int c = 0; c < row; c++) zb[c] += skip[c];
             Array.Copy(zb, 0, z, i * row, row);
         }
+        BufPool.Return(y);
+        BufPool.Return(h);
+        BufPool.Return(zb);
         return z;
     }
 
@@ -512,7 +542,7 @@ sealed class Embed
         int fo = (f + 2 * pf - 3) / sf + 1;
         int n = lin.N;
         int kk = 9 * cin;
-        float[] col = new float[to * fo * kk];
+        float[] col = BufPool.Rent(to * fo * kk);
         for (int i = 0; i < to; i++)
         {
             for (int j = 0; j < fo; j++)
@@ -538,10 +568,12 @@ sealed class Embed
                 }
             }
         }
-        float[] yb = lin.Apply(col, to * fo);
-        Acts.SwooshR(yb);
+        float[] yb = lin.ApplyPooled(col.AsSpan(0, to * fo * kk), to * fo);
+        Acts.SwooshR(yb.AsSpan(0, to * fo * n));
         float[] y = new float[(to + 2 * pad) * fo * n];
         Array.Copy(yb, 0, y, pad * fo * n, to * fo * n);
+        BufPool.Return(col);
+        BufPool.Return(yb);
         return (y, to, fo);
     }
 }

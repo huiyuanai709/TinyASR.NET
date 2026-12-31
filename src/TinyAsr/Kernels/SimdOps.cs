@@ -201,4 +201,213 @@ public static class SimdOps
         }
         for (; i < n; i++) dst[i] *= scale;
     }
+
+    public static float Max(ReadOnlySpan<float> x)
+    {
+        float m = float.NegativeInfinity;
+        int i = 0;
+        int n = x.Length;
+        if (Avx512F.IsSupported && n >= 16)
+        {
+            Vector512<float> vmax = Vector512.Create(float.NegativeInfinity);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 16; i += 16)
+                vmax = Avx512F.Max(vmax, Vector512.LoadUnsafe(ref Unsafe.Add(ref xr, i)));
+            for (int k = 0; k < 16; k++)
+                if (vmax[k] > m) m = vmax[k];
+        }
+        else if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> vmax = Vector256.Create(float.NegativeInfinity);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+                vmax = Avx.Max(vmax, Vector256.LoadUnsafe(ref Unsafe.Add(ref xr, i)));
+            for (int k = 0; k < 8; k++)
+                if (vmax[k] > m) m = vmax[k];
+        }
+        for (; i < n; i++)
+            if (x[i] > m) m = x[i];
+        return m;
+    }
+
+    /// <summary>In-place softmax. Exp uses Vector256.Exp when AVX is available.</summary>
+    public static void SoftmaxInPlace(Span<float> x) => SoftmaxCore(x, allowAllMasked: false);
+
+    /// <summary>Zipformer attention softmax: if every score is -inf, treat max as 0 and leave zeros when the sum is 0.</summary>
+    public static void SoftmaxInPlaceAllowAllMasked(Span<float> x) => SoftmaxCore(x, allowAllMasked: true);
+
+    static void SoftmaxCore(Span<float> x, bool allowAllMasked)
+    {
+        if (x.Length == 0) return;
+        float m = Max(x);
+        if (allowAllMasked && float.IsNegativeInfinity(m)) m = 0;
+        float s = 0;
+        int i = 0;
+        int n = x.Length;
+        if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> mv = Vector256.Create(m);
+            Vector256<float> acc = Vector256<float>.Zero;
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float d = ref Unsafe.Add(ref xr, i);
+                Vector256<float> e = Vector256.Exp(Avx.Subtract(Vector256.LoadUnsafe(ref d), mv));
+                e.StoreUnsafe(ref d);
+                acc = Avx.Add(acc, e);
+            }
+            s = Vector256.Sum(acc);
+        }
+        for (; i < n; i++)
+        {
+            float e = MathF.Exp(x[i] - m);
+            x[i] = e;
+            s += e;
+        }
+        if (allowAllMasked)
+        {
+            if (s > 0)
+                ScaleInPlace(x, 1f / s);
+        }
+        else
+        {
+            float inv = 1f / s;
+            ScaleInPlace(x, inv);
+        }
+    }
+
+    public static void ScaleInPlace(Span<float> dst, float scale)
+    {
+        int n = dst.Length;
+        int i = 0;
+        if (Avx512F.IsSupported && n >= 16)
+        {
+            Vector512<float> s = Vector512.Create(scale);
+            ref float dr = ref MemoryMarshal.GetReference(dst);
+            for (; i <= n - 16; i += 16)
+            {
+                ref float d = ref Unsafe.Add(ref dr, i);
+                Avx512F.Multiply(Vector512.LoadUnsafe(ref d), s).StoreUnsafe(ref d);
+            }
+        }
+        else if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> s = Vector256.Create(scale);
+            ref float dr = ref MemoryMarshal.GetReference(dst);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float d = ref Unsafe.Add(ref dr, i);
+                Avx.Multiply(Vector256.LoadUnsafe(ref d), s).StoreUnsafe(ref d);
+            }
+        }
+        for (; i < n; i++) dst[i] *= scale;
+    }
+
+    public static void SigmoidInPlace(Span<float> x)
+    {
+        int i = 0;
+        int n = x.Length;
+        if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> one = Vector256.Create(1f);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float d = ref Unsafe.Add(ref xr, i);
+                Vector256<float> v = Vector256.LoadUnsafe(ref d);
+                Vector256<float> e = Vector256.Exp(Avx.Subtract(Vector256<float>.Zero, v));
+                Avx.Divide(one, Avx.Add(one, e)).StoreUnsafe(ref d);
+            }
+        }
+        for (; i < n; i++)
+            x[i] = 1f / (1f + MathF.Exp(-x[i]));
+    }
+
+    public static void Silu(Span<float> x)
+    {
+        int i = 0;
+        int n = x.Length;
+        if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> one = Vector256.Create(1f);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float d = ref Unsafe.Add(ref xr, i);
+                Vector256<float> v = Vector256.LoadUnsafe(ref d);
+                Vector256<float> e = Vector256.Exp(Avx.Subtract(Vector256<float>.Zero, v));
+                Vector256<float> sig = Avx.Divide(one, Avx.Add(one, e));
+                Avx.Multiply(v, sig).StoreUnsafe(ref d);
+            }
+        }
+        for (; i < n; i++)
+        {
+            float v = x[i];
+            x[i] = v * (1f / (1f + MathF.Exp(-v)));
+        }
+    }
+
+    /// <summary>softplus(x) = max(x,0) + log(1 + exp(-|x|))</summary>
+    static Vector256<float> Softplus256(Vector256<float> x)
+    {
+        Vector256<float> ax = Vector256.Abs(x);
+        Vector256<float> e = Vector256.Exp(Avx.Subtract(Vector256<float>.Zero, ax));
+        Vector256<float> lg = Vector256.Log(Avx.Add(Vector256.Create(1f), e));
+        Vector256<float> pos = Avx.Max(x, Vector256<float>.Zero);
+        return Avx.Add(pos, lg);
+    }
+
+    public static void Swoosh(Span<float> x, float shift, float c)
+    {
+        int i = 0;
+        int n = x.Length;
+        if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> sh = Vector256.Create(shift);
+            Vector256<float> cc = Vector256.Create(c);
+            Vector256<float> k = Vector256.Create(0.08f);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float d = ref Unsafe.Add(ref xr, i);
+                Vector256<float> v = Vector256.LoadUnsafe(ref d);
+                Vector256<float> sp = Softplus256(Avx.Subtract(v, sh));
+                Avx.Subtract(Avx.Subtract(sp, Avx.Multiply(k, v)), cc).StoreUnsafe(ref d);
+            }
+        }
+        for (; i < n; i++)
+        {
+            float v = x[i];
+            float sp = MathF.Max(v - shift, 0f) + MathF.Log(1f + MathF.Exp(-MathF.Abs(v - shift)));
+            x[i] = sp - 0.08f * v - c;
+        }
+    }
+
+    public static void Swash(Span<float> x)
+    {
+        int i = 0;
+        int n = x.Length;
+        if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> one = Vector256.Create(1f);
+            Vector256<float> four = Vector256.Create(4f);
+            Vector256<float> quarter = Vector256.Create(0.25f);
+            Vector256<float> k = Vector256.Create(0.08f);
+            Vector256<float> cc = Vector256.Create(0.07831542f);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float d = ref Unsafe.Add(ref xr, i);
+                Vector256<float> v = Vector256.LoadUnsafe(ref d);
+                Vector256<float> sp = Softplus256(Avx.Subtract(Avx.Multiply(four, v), one));
+                Avx.Subtract(Avx.Subtract(Avx.Multiply(quarter, sp), Avx.Multiply(k, v)), cc).StoreUnsafe(ref d);
+            }
+        }
+        for (; i < n; i++)
+        {
+            float v = x[i];
+            float sp = MathF.Max(4f * v - 1f, 0f) + MathF.Log(1f + MathF.Exp(-MathF.Abs(4f * v - 1f)));
+            x[i] = 0.25f * sp - 0.08f * v - 0.07831542f;
+        }
+    }
 }

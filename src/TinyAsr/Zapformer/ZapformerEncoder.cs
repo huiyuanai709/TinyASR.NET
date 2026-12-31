@@ -271,10 +271,12 @@ sealed class ZapEmbed
         var (rows, tc, _) = Conv3Swash(x1, t1, f1, _c2, cin: 64, st: 1, sf: 2, pf: 0, pad: 3);
 
         int row = Fw * C3;
-        float[] z = new float[tc * row];
+        float[] z = BufPool.Rent(tc * row);
+        float[] y = BufPool.Rent(row);
+        float[] h = BufPool.Rent(Fw * _pw1.N);
+        float[] zb = BufPool.Rent(row);
         for (int i = 0; i < tc; i++)
         {
-            float[] y = new float[row];
             for (int f = 0; f < Fw; f++)
             {
                 Span<float> a = y.AsSpan(f * C3, C3);
@@ -288,20 +290,24 @@ sealed class ZapEmbed
                         int ff = f + df - 3;
                         ReadOnlySpan<float> ww = _dwW.AsSpan((dt * 7 + df) * C3, C3);
                         ReadOnlySpan<float> xx = rows.AsSpan((i + dt) * row + ff * C3, C3);
-                        for (int c = 0; c < C3; c++) a[c] += ww[c] * xx[c];
+                        SimdOps.AddProduct(a, ww, xx);
                     }
                 }
             }
-            float[] h = _pw1.Apply(y, Fw);
-            Acts.Swash(h);
-            float[] zb = _pw2.Apply(h, Fw);
+            _pw1.ApplyInto(y.AsSpan(0, row), Fw, h.AsSpan(0, Fw * _pw1.N));
+            Acts.Swash(h.AsSpan(0, Fw * _pw1.N));
+            _pw2.ApplyInto(h.AsSpan(0, Fw * _pw1.N), Fw, zb.AsSpan(0, row));
             ReadOnlySpan<float> skip = rows.AsSpan((3 + i) * row, row);
             for (int c = 0; c < row; c++) zb[c] += skip[c];
-            zb.AsSpan().CopyTo(z.AsSpan(i * row, row));
+            zb.AsSpan(0, row).CopyTo(z.AsSpan(i * row, row));
         }
 
-        float[] output = _out.Apply(z, tc);
+        float[] output = _out.Apply(z.AsSpan(0, tc * row), tc);
         for (int i = 0; i < output.Length; i++) output[i] *= 0.15f;
+        BufPool.Return(z);
+        BufPool.Return(y);
+        BufPool.Return(h);
+        BufPool.Return(zb);
         return (output, tc);
     }
 
@@ -311,7 +317,7 @@ sealed class ZapEmbed
         int fo = (f + 2 * pf - 3) / sf + 1;
         int n = lin.N;
         float[] y = new float[(to + 2 * pad) * fo * n];
-        float[] col = new float[to * fo * 9 * cin];
+        float[] col = BufPool.Rent(to * fo * 9 * cin);
         for (int i = 0; i < to; i++)
         {
             for (int j = 0; j < fo; j++)
@@ -334,9 +340,11 @@ sealed class ZapEmbed
                 }
             }
         }
-        float[] yb = lin.Apply(col, to * fo);
-        Acts.Swash(yb);
-        yb.AsSpan().CopyTo(y.AsSpan(pad * fo * n, to * fo * n));
+        float[] yb = lin.ApplyPooled(col.AsSpan(0, to * fo * 9 * cin), to * fo);
+        Acts.Swash(yb.AsSpan(0, to * fo * n));
+        yb.AsSpan(0, to * fo * n).CopyTo(y.AsSpan(pad * fo * n, to * fo * n));
+        BufPool.Return(col);
+        BufPool.Return(yb);
         return (y, to, fo);
     }
 }
@@ -355,9 +363,11 @@ sealed class ZapFfn
 
     public float[] Forward(ReadOnlySpan<float> x, int t)
     {
-        float[] h = _in.Apply(x, t);
-        Acts.Silu(h);
-        return _out.Apply(h, t);
+        float[] h = _in.ApplyPooled(x, t);
+        Acts.Silu(h.AsSpan(0, t * _in.N));
+        float[] o = _out.ApplyPooled(h.AsSpan(0, t * _in.N), t);
+        BufPool.Return(h);
+        return o;
     }
 }
 
@@ -385,20 +395,22 @@ sealed class ZapConv
     public float[] Forward(ReadOnlySpan<float> x, int t)
     {
         int d = _dim, k = _kernel, leftPad = k - 1;
-        float[] xs = x.ToArray();
-        for (int i = 0; i < xs.Length; i++) xs[i] *= 3f;
-        float[] xy = _inProj.Apply(xs, t);
-        float[] xPart = new float[t * d];
-        float[] yGate = new float[t * d];
+        float[] xs = BufPool.Rent(x.Length);
+        x.CopyTo(xs);
+        for (int i = 0; i < x.Length; i++) xs[i] *= 3f;
+        float[] xy = _inProj.ApplyPooled(xs.AsSpan(0, x.Length), t);
+        float[] xPart = BufPool.Rent(t * d);
+        float[] yGate = BufPool.Rent(t * d);
         for (int i = 0; i < t; i++)
         {
             Array.Copy(xy, i * 2 * d, xPart, i * d, d);
             Array.Copy(xy, i * 2 * d + d, yGate, i * d, d);
         }
-        Acts.SigmoidInPlace(yGate);
+        Acts.SigmoidInPlace(yGate.AsSpan(0, t * d));
 
-        float[] h = new float[t * d];
-        float[] cumsum = new float[d];
+        float[] h = BufPool.Rent(t * d);
+        float[] cumsum = BufPool.Rent(d);
+        cumsum.AsSpan(0, d).Clear();
         for (int i = 0; i < t; i++)
         {
             for (int c = 0; c < d; c++) cumsum[c] += xPart[i * d + c];
@@ -411,13 +423,20 @@ sealed class ZapConv
                 int ti = i + j - leftPad;
                 ReadOnlySpan<float> ww = _dwW.AsSpan(j * d, d);
                 ReadOnlySpan<float> xx = xPart.AsSpan(ti * d, d);
-                for (int c = 0; c < d; c++) dst[c] += ww[c] * xx[c];
+                SimdOps.AddProduct(dst, ww, xx);
             }
             for (int c = 0; c < d; c++)
                 dst[c] = (dst[c] + cumsum[c] * invN * _wmW[c]) * yGate[i * d + c];
         }
-        Acts.Silu(h);
-        return _outProj.Apply(h, t);
+        Acts.Silu(h.AsSpan(0, t * d));
+        float[] result = _outProj.ApplyPooled(h.AsSpan(0, t * d), t);
+        BufPool.Return(xs);
+        BufPool.Return(xy);
+        BufPool.Return(xPart);
+        BufPool.Return(yGate);
+        BufPool.Return(h);
+        BufPool.Return(cumsum);
+        return result;
     }
 }
 
@@ -457,30 +476,32 @@ sealed class ZapAttn
         int nLags = 2 * t - 1;
         int nf2 = 2 * NumFreqs;
 
-        float[] xq = xQkp.ToArray();
-        _inNorm.Apply(xq, dim);
-        float[] qkp = _qkp.Apply(xq, t);
+        float[] xq = BufPool.Rent(xQkp.Length);
+        xQkp.CopyTo(xq);
+        _inNorm.Apply(xq.AsSpan(0, xQkp.Length), dim);
+        float[] qkp = _qkp.ApplyPooled(xq.AsSpan(0, xQkp.Length), t);
 
         // rel_w (h*pd x nf2) @ basis^T => (h*pd x n_lags); basis is n_lags x nf2 row-major
-        float[] rwb = new float[h * pd * nLags];
+        float[] rwb = BufPool.Rent(h * pd * nLags);
         Gemm.MultiplyAT(_relW, basis, rwb, h * pd, nf2, nLags, null);
 
-        float[] vg = _vg.Apply(xVg, t);
-        float[] vAll = new float[t * vdim];
-        float[] gIn = new float[t * vdim];
-        float[] gOut = new float[t * vdim];
+        float[] vg = _vg.ApplyPooled(xVg, t);
+        float[] vAll = BufPool.Rent(t * vdim);
+        float[] gIn = BufPool.Rent(t * vdim);
+        float[] gOut = BufPool.Rent(t * vdim);
         for (int i = 0; i < t; i++)
         {
             Array.Copy(vg, i * 3 * vdim, vAll, i * vdim, vdim);
             Array.Copy(vg, i * 3 * vdim + vdim, gIn, i * vdim, vdim);
             Array.Copy(vg, i * 3 * vdim + 2 * vdim, gOut, i * vdim, vdim);
         }
-        Acts.SigmoidInPlace(gIn);
-        Acts.SigmoidInPlace(gOut);
-        SimdOps.Multiply(vAll, vAll, gIn);
+        Acts.SigmoidInPlace(gIn.AsSpan(0, t * vdim));
+        Acts.SigmoidInPlace(gOut.AsSpan(0, t * vdim));
+        SimdOps.Multiply(vAll.AsSpan(0, t * vdim), vAll.AsSpan(0, t * vdim), gIn.AsSpan(0, t * vdim));
 
-        float[] wm = new float[t * vdim];
-        float[] cumsum = new float[vdim];
+        float[] wm = BufPool.Rent(t * vdim);
+        float[] cumsum = BufPool.Rent(vdim);
+        cumsum.AsSpan(0, vdim).Clear();
         for (int i = 0; i < t; i++)
         {
             float invN = 1f / (i + 1);
@@ -494,8 +515,8 @@ sealed class ZapAttn
         }
 
         float kScale = 1f / MathF.Sqrt(qd);
-        float[] outV = new float[t * vdim];
-        float[] headOuts = new float[h * t * vd];
+        float[] outV = BufPool.Rent(t * vdim);
+        float[] headOuts = BufPool.Rent(h * t * vd);
 
         float[] qh = ArrayPool<float>.Shared.Rent(t * qd);
         float[] ph = ArrayPool<float>.Shared.Rent(t * pd);
@@ -570,8 +591,20 @@ sealed class ZapAttn
 
         for (int i = 0; i < t * vdim; i++)
             outV[i] += wm[i];
-        SimdOps.Multiply(outV, outV, gOut);
-        return _out.Apply(outV, t);
+        SimdOps.Multiply(outV.AsSpan(0, t * vdim), outV.AsSpan(0, t * vdim), gOut.AsSpan(0, t * vdim));
+        float[] result = _out.ApplyPooled(outV.AsSpan(0, t * vdim), t);
+        BufPool.Return(xq);
+        BufPool.Return(qkp);
+        BufPool.Return(rwb);
+        BufPool.Return(vg);
+        BufPool.Return(vAll);
+        BufPool.Return(gIn);
+        BufPool.Return(gOut);
+        BufPool.Return(wm);
+        BufPool.Return(cumsum);
+        BufPool.Return(outV);
+        BufPool.Return(headOuts);
+        return result;
     }
 }
 
@@ -590,27 +623,33 @@ sealed class ZapLayer
 
     public void Forward(Span<float> src, int t, int dim, float[] basis, int chunkS, int leftChunks)
     {
-        float[] srcOrig = src.ToArray();
+        float[] srcOrig = BufPool.Rent(src.Length);
+        src.CopyTo(srcOrig);
 
         float[] f1 = _ff1.Forward(src, t);
         for (int i = 0; i < src.Length; i++) src[i] += f1[i];
+        BufPool.Return(f1);
 
-        float[] sa = _attn.Forward(srcOrig, src, t, dim, basis, chunkS, leftChunks);
+        float[] sa = _attn.Forward(srcOrig.AsSpan(0, src.Length), src, t, dim, basis, chunkS, leftChunks);
         for (int i = 0; i < src.Length; i++) src[i] += sa[i];
+        BufPool.Return(sa);
 
         if (_conv is not null)
         {
             float[] cv = _conv.Forward(src, t);
             for (int i = 0; i < src.Length; i++) src[i] += cv[i];
+            BufPool.Return(cv);
             if (_ff2 is not null)
             {
                 float[] f2 = _ff2.Forward(src, t);
                 for (int i = 0; i < src.Length; i++) src[i] += f2[i];
+                BufPool.Return(f2);
             }
         }
 
         for (int i = 0; i < src.Length; i++)
             src[i] = srcOrig[i] + 0.25f * (src[i] - srcOrig[i]);
+        BufPool.Return(srcOrig);
 
         _norm.Apply(src, dim);
         for (int i = 0; i < src.Length; i++)
@@ -641,8 +680,8 @@ sealed class ZapStack
         int chunkS = chunkSize >= _ds ? chunkSize / _ds : 0;
 
         // x_full (t_pad x d0) is already row-major (t x (ds * d0))
-        float[] src = _proj.Apply(xFull.AsSpan(0, t * fullDim), t);
-        float[] bypass = new float[t * dim];
+        float[] src = _proj.ApplyPooled(xFull.AsSpan(0, t * fullDim), t);
+        float[] bypass = BufPool.Rent(t * dim);
         float r0 = _residualScales[0];
         for (int i = 0; i < t * dim; i++)
         {
@@ -653,13 +692,16 @@ sealed class ZapStack
         float[] basis = AngularFreqBasis(t);
         for (int l = 0; l < _layers.Count; l++)
         {
-            _layers[l].Forward(src, t, dim, basis, chunkS, leftChunks);
+            _layers[l].Forward(src.AsSpan(0, t * dim), t, dim, basis, chunkS, leftChunks);
             float rl = _residualScales[l + 1];
-            for (int i = 0; i < bypass.Length; i++) bypass[i] += rl * src[i];
+            for (int i = 0; i < t * dim; i++) bypass[i] += rl * src[i];
         }
 
-        float[] delta = _projT.Apply(bypass, t);
+        float[] delta = _projT.ApplyPooled(bypass.AsSpan(0, t * dim), t);
         for (int i = 0; i < t * fullDim; i++) xFull[i] += delta[i];
+        BufPool.Return(src);
+        BufPool.Return(bypass);
+        BufPool.Return(delta);
     }
 
     /// <summary>Triangular angular-frequency basis for lags -(t-1)..=(t-1): (2t-1) x (2*NumFreqs).</summary>

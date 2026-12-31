@@ -46,6 +46,15 @@ public sealed class Linear
         return y;
     }
 
+    /// <summary>Like Apply, but the result is rented from ArrayPool and may be longer than m*N.</summary>
+    public float[] ApplyPooled(ReadOnlySpan<float> x, int m)
+    {
+        int len = m * N;
+        float[] y = BufPool.Rent(len);
+        ApplyInto(x, m, y.AsSpan(0, len));
+        return y;
+    }
+
     public void ApplyInto(ReadOnlySpan<float> x, int m, Span<float> y)
     {
         if (x.Length < m * K || y.Length < m * N) throw new ArgumentException("buffer size");
@@ -290,55 +299,19 @@ public static class Acts
     public static void SwooshL(Span<float> x) => Swoosh(x, 4f, 0.035f);
     public static void SwooshR(Span<float> x) => Swoosh(x, 1f, 0.3132617f);
 
-    public static void Swoosh(Span<float> x, float shift, float c)
-    {
-        for (int i = 0; i < x.Length; i++)
-        {
-            float v = x[i];
-            x[i] = Softplus(v - shift) - 0.08f * v - c;
-        }
-    }
+    public static void Swoosh(Span<float> x, float shift, float c) => SimdOps.Swoosh(x, shift, c);
 
     public static float Sigmoid(float x) => 1f / (1f + MathF.Exp(-x));
     public static float Tanh(float x) => MathF.Tanh(x);
 
     /// <summary>Swash(x) = 0.25 * softplus(4x - 1) - 0.08x - 0.07831542 (Zapformer frontend).</summary>
-    public static void Swash(Span<float> x)
-    {
-        for (int i = 0; i < x.Length; i++)
-        {
-            float v = x[i];
-            x[i] = 0.25f * Softplus(4f * v - 1f) - 0.08f * v - 0.07831542f;
-        }
-    }
+    public static void Swash(Span<float> x) => SimdOps.Swash(x);
 
-    public static void Silu(Span<float> x)
-    {
-        for (int i = 0; i < x.Length; i++)
-        {
-            float v = x[i];
-            x[i] = v * Sigmoid(v);
-        }
-    }
+    public static void Silu(Span<float> x) => SimdOps.Silu(x);
 
-    public static void SigmoidInPlace(Span<float> x)
-    {
-        for (int i = 0; i < x.Length; i++) x[i] = Sigmoid(x[i]);
-    }
+    public static void SigmoidInPlace(Span<float> x) => SimdOps.SigmoidInPlace(x);
 
-    public static void SoftmaxInPlace(Span<float> x)
-    {
-        float m = float.NegativeInfinity;
-        for (int i = 0; i < x.Length; i++) if (x[i] > m) m = x[i];
-        float s = 0;
-        for (int i = 0; i < x.Length; i++)
-        {
-            x[i] = MathF.Exp(x[i] - m);
-            s += x[i];
-        }
-        float inv = 1f / s;
-        for (int i = 0; i < x.Length; i++) x[i] *= inv;
-    }
+    public static void SoftmaxInPlace(Span<float> x) => SimdOps.SoftmaxInPlace(x);
 
     /// <summary>C = Q (rows x dh) @ K_strided^T. K layout: tk rows of k_stride, head starts at col0.</summary>
     public static float[] GemmAttnQk(ReadOnlySpan<float> q, int rows, ReadOnlySpan<float> k, int tk, int dh, int kStride, int col0)
