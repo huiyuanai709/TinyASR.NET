@@ -20,6 +20,15 @@ internal static class Program
         if (args.Length >= 1 && args[0] == "--mic-check")
             return MicCheck.Run(args);
 
+        // Renders the window to a PNG without a microphone, for checking the layout:
+        //   TinyAsr.App --screenshot <out.png> [--demo zh|en]
+        if (args.Length >= 2 && args[0] == "--screenshot")
+        {
+            ScreenshotRequest.Path = args[1];
+            int demo = Array.IndexOf(args, "--demo");
+            if (demo >= 0 && demo + 1 < args.Length) ScreenshotRequest.Demo = args[demo + 1];
+        }
+
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         return 0;
     }
@@ -29,6 +38,12 @@ internal static class Program
             .UsePlatformDetect()
             .WithInterFont()
             .LogToTrace();
+}
+
+internal static class ScreenshotRequest
+{
+    public static string? Path;
+    public static string? Demo;
 }
 
 internal static class HeadlessWav
@@ -49,6 +64,8 @@ internal static class HeadlessWav
         bool realtime = args.Contains("--realtime");
         int chunk = Math.Max(1, Microphone.SampleRate * chunkMs / 1000);
         int partials = 0, commits = 0;
+        var doc = new TranscriptDocument();
+        doc.StartRecording();
         var clock = System.Diagnostics.Stopwatch.StartNew();
         double audioSeconds = 0;
         void Show(List<LiveEvent> events)
@@ -59,10 +76,11 @@ internal static class HeadlessWav
                 switch (e.Kind)
                 {
                     case LiveEventKind.Detected: Console.WriteLine($"detected {at}: " + e.Text); break;
-                    case LiveEventKind.Partial: partials++; Console.WriteLine($"partial {at}: " + e.Text); break;
-                    case LiveEventKind.Commit: commits++; Console.WriteLine($"commit {at}: " + e.Text); break;
+                    case LiveEventKind.Partial: partials++; doc.Partial(e.Text, e.CharUnits); Console.WriteLine($"partial {at}: " + e.Text); break;
+                    case LiveEventKind.Commit: commits++; doc.Commit(e.Text, e.CharUnits); Console.WriteLine($"commit {at}: " + e.Text); break;
+                    case LiveEventKind.Replace: doc.Replace(e.Text); Console.WriteLine($"replace {at}: " + e.Text.Replace("\n", " / ")); break;
                     case LiveEventKind.DetectionFailed: Console.WriteLine($"detection failed {at}: " + e.Text); break;
-                    case LiveEventKind.Reset: Console.WriteLine($"reset {at}: default-model text discarded"); break;
+                    case LiveEventKind.Reset: doc.Reset(); Console.WriteLine($"reset {at}: default-model text discarded"); break;
                 }
             }
         }
@@ -79,7 +97,9 @@ internal static class HeadlessWav
             Show(live.Push(audio.AsSpan(off, n)));
         }
         Show(live.Finish());
+        doc.KeepUncommittedPartial();
         Console.WriteLine($"partials={partials} commits={commits}");
+        Console.WriteLine("display: " + doc.FullText.Replace("\n", " / "));
         return live.Choice is null ? 2 : 0;
     }
 }

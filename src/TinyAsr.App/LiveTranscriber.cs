@@ -4,9 +4,10 @@ using TinyAsr.Vad;
 
 namespace TinyAsr.App;
 
-public enum LiveEventKind { Detected, Partial, Commit, DetectionFailed, Reset }
+public enum LiveEventKind { Detected, Partial, Commit, DetectionFailed, Reset, Replace }
 
-public sealed record LiveEvent(LiveEventKind Kind, string Text, AutoModelChoice? Choice = null);
+/// <summary>One live event. <see cref="CharUnits"/> is true when the model writes characters without spaces (Chinese, Japanese).</summary>
+public sealed record LiveEvent(LiveEventKind Kind, string Text, AutoModelChoice? Choice = null, bool CharUnits = true);
 
 /// <summary>
 /// Streaming transcription for live microphone audio.
@@ -44,6 +45,9 @@ public sealed class LiveTranscriber
     int _nextDetectAt = DetectAfterSamples;
     Task<DetectionOutcome>? _detection;
     readonly Dictionary<string, AsrModel> _loaded = new();
+    // Committed pieces of the current model, for tinypar paragraph formatting at finish.
+    readonly List<IReadOnlyList<AsrWord>> _pieces = new();
+    TinyAsr.Par.TinyPar? _para;
     Task? _preload;
 
     public AutoModelChoice? Choice { get; private set; }
@@ -144,6 +148,7 @@ public sealed class LiveTranscriber
         }
         _finished = true;
         Collect(_session!.Finish(), output);
+        FormatParagraphs(output);
         return output;
     }
 
@@ -236,6 +241,7 @@ public sealed class LiveTranscriber
         bool switchModel = outcome.Model is not null || choice.LanguageCode != _lang;
         if (switchModel)
         {
+            _pieces.Clear();
             if (_defaultOutput)
                 output.Add(new LiveEvent(LiveEventKind.Reset, ""));
             _model = outcome.Model ?? _model;
@@ -263,14 +269,49 @@ public sealed class LiveTranscriber
                 case CommitEvent c:
                     string ct = Join(c.Words, sep);
                     if (!_settled && ct.Length > 0) _defaultOutput = true;
-                    output.Add(new LiveEvent(LiveEventKind.Commit, ct));
+                    if (ct.Any(char.IsLetterOrDigit)) _pieces.Add(c.Words);
+                    output.Add(new LiveEvent(LiveEventKind.Commit, ct, CharUnits: chars));
                     break;
                 case PartialEvent p:
                     string pt = Join(p.Open.Concat(p.Tail), sep);
                     if (!_settled && pt.Length > 0) _defaultOutput = true;
-                    output.Add(new LiveEvent(LiveEventKind.Partial, pt));
+                    output.Add(new LiveEvent(LiveEventKind.Partial, pt, CharUnits: chars));
                     break;
             }
+        }
+    }
+
+    /// <summary>
+    /// tinyasr session finish: when tinypar is available, at least two pieces were committed and the text has at
+    /// least 300 characters, tinypar decides line and paragraph breaks and the recording's text is replaced.
+    /// tinypar is loaded from a local models folder or the cache, and downloaded only when this is needed.
+    /// </summary>
+    void FormatParagraphs(List<LiveEvent> output)
+    {
+        if (_pieces.Count < 2 || _model is null) return;
+        int totalChars = 0;
+        foreach (var piece in _pieces)
+            foreach (string s in TinyAsr.Par.ParaState.SplitTexts(piece.ToList()))
+                totalChars += s.EnumerateRunes().Count();
+        if (totalChars < TinyAsr.Par.TinyPar.MinParaChars) return;
+        try
+        {
+            if (_para is null)
+            {
+                string path = ModelStore.Ensure("tinypar.tpar.gz", DownloadProgress);
+                _para = AsrModel.TryLoadParagraphModel(path);
+            }
+            if (_para is null) return;
+            bool chars = _model.Languages[_model.ResolveLang(_lang)].Units == "char";
+            string code = _model.Languages[_model.ResolveLang(_lang)].Code;
+            List<AsrWord> formatted = _para.FormatAll(_pieces, code);
+            string text = TranscriptDocument.RenderWords(formatted, chars);
+            if (text.Length > 0)
+                output.Add(new LiveEvent(LiveEventKind.Replace, text, CharUnits: chars));
+        }
+        catch (Exception)
+        {
+            // Paragraph formatting is optional; keep the joined text if tinypar cannot be loaded.
         }
     }
 

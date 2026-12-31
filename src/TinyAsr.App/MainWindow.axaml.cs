@@ -9,24 +9,20 @@ namespace TinyAsr.App;
 public partial class MainWindow : Window
 {
     readonly ConcurrentQueue<float[]> _queue = new();
-    readonly List<string> _committed = new();
+    readonly TranscriptDocument _doc = new();
     IMicrophoneCapture? _mic;
     LiveTranscriber? _live;
     Thread? _worker;
     volatile bool _recording;
     volatile bool _stopRequested;
-    // Last live text shown, and whether a commit came after it. Touched on the UI thread only.
-    string _lastPartial = "";
-    bool _partialCommitted = true;
     bool _modelsReady;
-    // Commits before this recording started; a model switch (Reset) drops only this recording's commits.
-    int _recordingStart;
 
     public MainWindow()
     {
         InitializeComponent();
         Opened += (_, _) => PrepareModels();
         Closing += (_, _) => StopRecording(wait: true);
+        Render();
     }
 
     void PrepareModels()
@@ -75,10 +71,8 @@ public partial class MainWindow : Window
 
     void OnClearClick(object? sender, RoutedEventArgs e)
     {
-        _committed.Clear();
-        _recordingStart = 0;
-        CommittedText.Text = "";
-        PartialText.Text = "";
+        _doc.Clear();
+        Render();
     }
 
     void StartRecording()
@@ -101,13 +95,12 @@ public partial class MainWindow : Window
 
         _recording = true;
         _stopRequested = false;
-        _lastPartial = "";
-        _partialCommitted = true;
-        _recordingStart = _committed.Count;
-        RecordButton.Content = "Stop recording";
+        _doc.StartRecording();
+        RecordButton.Classes.Set("recording", true);
+        ToolTip.SetTip(RecordButton, "Stop recording");
         StatusText.Text = $"Recording ({_mic.Backend}). Detecting language...";
         LanguageText.Text = "Detected language: listening... (starting with the Chinese model)";
-        PartialText.Text = "";
+        Render();
 
         LiveTranscriber live = _live;
         _worker = new Thread(() => Work(live)) { IsBackground = true, Name = "transcribe" };
@@ -122,7 +115,8 @@ public partial class MainWindow : Window
         _mic?.Dispose();
         _mic = null;
         _stopRequested = true;
-        RecordButton.Content = "Start recording";
+        RecordButton.Classes.Set("recording", false);
+        ToolTip.SetTip(RecordButton, "Start recording");
         RecordButton.IsEnabled = false;
         StatusText.Text = "Finishing...";
         if (wait) _worker?.Join(10000);
@@ -162,13 +156,8 @@ public partial class MainWindow : Window
             {
                 RecordButton.IsEnabled = _modelsReady;
                 // The session commits the open text at finish; if anything was still live and not committed, keep it.
-                if (!_partialCommitted && _lastPartial.Any(char.IsLetterOrDigit))
-                {
-                    _committed.Add(_lastPartial);
-                    CommittedText.Text = string.Join(Environment.NewLine, _committed);
-                    _partialCommitted = true;
-                }
-                PartialText.Text = "";
+                _doc.KeepUncommittedPartial();
+                Render();
             });
         }
     }
@@ -189,36 +178,31 @@ public partial class MainWindow : Window
                 case LiveEventKind.Partial:
                     Ui(() =>
                     {
-                        PartialText.Text = ev.Text;
-                        if (ev.Text.Length > 0)
-                        {
-                            _lastPartial = ev.Text;
-                            _partialCommitted = false;
-                        }
+                        _doc.Partial(ev.Text, ev.CharUnits);
+                        Render();
                     });
                     break;
                 case LiveEventKind.Commit:
-                    // Never add a line that is only punctuation (for example a lone "。").
-                    if (!ev.Text.Any(char.IsLetterOrDigit)) break;
                     Ui(() =>
                     {
-                        _partialCommitted = true;
-                        _committed.Add(ev.Text);
-                        CommittedText.Text = string.Join(Environment.NewLine, _committed);
-                        PartialText.Text = "";
-                        CommittedScroll.ScrollToEnd();
+                        _doc.Commit(ev.Text, ev.CharUnits);
+                        Render();
+                    });
+                    break;
+                case LiveEventKind.Replace:
+                    // tinypar decided the paragraph and line breaks of this recording.
+                    Ui(() =>
+                    {
+                        _doc.Replace(ev.Text);
+                        Render();
                     });
                     break;
                 case LiveEventKind.Reset:
                     // The default model was wrong: drop what it showed in this recording.
                     Ui(() =>
                     {
-                        if (_committed.Count > _recordingStart)
-                            _committed.RemoveRange(_recordingStart, _committed.Count - _recordingStart);
-                        CommittedText.Text = string.Join(Environment.NewLine, _committed);
-                        PartialText.Text = "";
-                        _lastPartial = "";
-                        _partialCommitted = true;
+                        _doc.Reset();
+                        Render();
                     });
                     break;
                 case LiveEventKind.DetectionFailed:
@@ -230,6 +214,27 @@ public partial class MainWindow : Window
                     break;
             }
         }
+    }
+
+    /// <summary>Shows committed text and the live partial (muted) in the same text area.</summary>
+    void Render()
+    {
+        string committed = _doc.CommittedText;
+        string partial = _doc.PartialText;
+        CommittedText.Text = committed + partial;
+        Placeholder.IsVisible = committed.Length == 0 && partial.Length == 0;
+        CommittedScroll.ScrollToEnd();
+    }
+
+    /// <summary>For screenshots: show text as if it had been transcribed.</summary>
+    internal void ShowDemoText(string committed, string partial)
+    {
+        _doc.Clear();
+        _doc.StartRecording();
+        if (committed.Length > 0) _doc.Commit(committed, charUnits: committed.Any(c => c > 0x2E80));
+        if (partial.Length > 0) _doc.Partial(partial, charUnits: partial.Any(c => c > 0x2E80));
+        StatusText.Text = partial.Length > 0 ? "Recording" : "Stopped";
+        Render();
     }
 
     static void Ui(Action action) => Dispatcher.UIThread.Post(action);
