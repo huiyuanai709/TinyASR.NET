@@ -10,7 +10,7 @@ internal static class Program
     {
         // Headless check of the same streaming path the window uses:
         //   TinyAsr.App --transcribe-wav <audio.wav> [--chunk-ms N]
-        // Feeds the wav in small chunks, as microphone capture would.
+        // Feeds the wav in small chunks, as microphone capture would. Add --realtime to pace them.
         if (args.Length >= 2 && args[0] == "--transcribe-wav")
             return HeadlessWav.Run(args);
 
@@ -41,23 +41,39 @@ internal static class HeadlessWav
         float[] audio = WavReader.ReadMono16k(args[1]);
         var live = new LiveTranscriber();
         Console.WriteLine("models: " + live.Prepare());
+        // --realtime paces the chunks like a microphone, and event times are then wall time too.
+        bool realtime = args.Contains("--realtime");
         int chunk = Math.Max(1, Microphone.SampleRate * chunkMs / 1000);
         int partials = 0, commits = 0;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        double audioSeconds = 0;
         void Show(List<LiveEvent> events)
         {
             foreach (LiveEvent e in events)
             {
+                string at = $"audio {audioSeconds:F2}s wall {clock.Elapsed.TotalSeconds:F2}s";
                 switch (e.Kind)
                 {
-                    case LiveEventKind.Detected: Console.WriteLine("detected: " + e.Text); break;
-                    case LiveEventKind.Partial: partials++; Console.WriteLine("partial: " + e.Text); break;
-                    case LiveEventKind.Commit: commits++; Console.WriteLine("commit: " + e.Text); break;
-                    case LiveEventKind.DetectionFailed: Console.WriteLine("detection failed: " + e.Text); break;
+                    case LiveEventKind.Detected: Console.WriteLine($"detected {at}: " + e.Text); break;
+                    case LiveEventKind.Partial: partials++; Console.WriteLine($"partial {at}: " + e.Text); break;
+                    case LiveEventKind.Commit: commits++; Console.WriteLine($"commit {at}: " + e.Text); break;
+                    case LiveEventKind.DetectionFailed: Console.WriteLine($"detection failed {at}: " + e.Text); break;
+                    case LiveEventKind.Reset: Console.WriteLine($"reset {at}: default-model text discarded"); break;
                 }
             }
         }
         for (int off = 0; off < audio.Length; off += chunk)
-            Show(live.Push(audio.AsSpan(off, Math.Min(chunk, audio.Length - off))));
+        {
+            int n = Math.Min(chunk, audio.Length - off);
+            if (realtime)
+            {
+                double due = (off + n) * 1000.0 / Microphone.SampleRate;
+                int wait = (int)(due - clock.Elapsed.TotalMilliseconds);
+                if (wait > 0) Thread.Sleep(wait);
+            }
+            audioSeconds = (off + n) / (double)Microphone.SampleRate;
+            Show(live.Push(audio.AsSpan(off, n)));
+        }
         Show(live.Finish());
         Console.WriteLine($"partials={partials} commits={commits}");
         return live.Choice is null ? 2 : 0;

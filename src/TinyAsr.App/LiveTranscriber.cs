@@ -4,45 +4,85 @@ using TinyAsr.Vad;
 
 namespace TinyAsr.App;
 
-public enum LiveEventKind { Detected, Partial, Commit, DetectionFailed }
+public enum LiveEventKind { Detected, Partial, Commit, DetectionFailed, Reset }
 
 public sealed record LiveEvent(LiveEventKind Kind, string Text, AutoModelChoice? Choice = null);
 
 /// <summary>
-/// Streaming transcription for live microphone audio. Audio is buffered until there is
-/// enough speech for tinylid to pick the language and model; then the buffered audio and
-/// all later audio go through <see cref="AsrSession"/>, which emits partial and commit events.
+/// Streaming transcription for live microphone audio.
+/// Recognition starts at once with a default model (Chinese), so live text appears as soon as the
+/// model writes it, as in tinyasr with the language already chosen. All audio is kept while tinylid
+/// detects the language on a background thread; if the detected model or language differs, the
+/// default session's output is discarded (<see cref="LiveEventKind.Reset"/>), the detected model
+/// replays the kept audio and continues with the audio that follows.
 /// All calls must be made from one thread.
 /// </summary>
 public sealed class LiveTranscriber
 {
     const int Sr = 16000;
-    const int DetectAfterSamples = Sr * 2;       // try detection after 2 s
-    const int ForceDetectSamples = Sr * 6;       // detect anyway after 6 s
+    const int DetectAfterSamples = Sr;           // first detection attempt after 1 s
+    const int DetectRetrySamples = Sr * 4 / 10;  // retry every 0.4 s
+    const int ForceDetectSamples = Sr * 6;       // accept the best guess after 6 s
     const float SpeechRms = 0.01f;
+    const string DefaultModelFile = "zh.tzf.gz";
+    const string DefaultLanguage = "zh-Hans";
+
+    sealed record DetectionOutcome(AutoModelChoice? Choice, string? Error, AsrModel? Model, SileroVad? Vad);
 
     readonly int _beam;
-    readonly List<float> _pendingDetect = new();
+    readonly List<float> _audio = new();
     LidModel? _lid;
     string? _modelsDir;
+    SileroVad? _vad;
     AsrModel? _model;
     AsrSession? _session;
     string _lang = "";
+    string _modelFile = "";
     bool _finished;
-    int _sinceDetectAttempt;
+    bool _settled;              // language decided (or given up); kept audio can be dropped
+    bool _defaultOutput;        // something from the default session was shown
+    int _nextDetectAt = DetectAfterSamples;
+    Task<DetectionOutcome>? _detection;
+    readonly Dictionary<string, AsrModel> _loaded = new();
+    Task? _preload;
 
     public AutoModelChoice? Choice { get; private set; }
     public string? DetectionError { get; private set; }
     public bool IsFinished => _finished;
+    /// <summary>True once the language has been detected (or detection was given up).</summary>
+    public bool LanguageSettled => _settled;
 
     public LiveTranscriber(int beam = AsrModel.DefaultBeam) => _beam = beam;
 
-    /// <summary>Loads tinylid and checks the bundled models directory.</summary>
+    /// <summary>Loads tinylid, the VAD and the default model, and checks the bundled models directory.</summary>
     public string Prepare()
     {
         _modelsDir = ModelAutoSelect.RequireModelsDirectory();
         _lid = LidModel.Load(ModelAutoSelect.RequireFile(_modelsDir, ModelAutoSelect.LidFile));
-        ModelAutoSelect.RequireFile(_modelsDir, ModelAutoSelect.VadFile);
+        _vad = SileroVad.Load(ModelAutoSelect.RequireFile(_modelsDir, ModelAutoSelect.VadFile));
+        _model = AsrModel.Load(ModelAutoSelect.RequireFile(_modelsDir, DefaultModelFile));
+        _modelFile = DefaultModelFile;
+        _lang = DefaultLanguage;
+        _session = new AsrSession(_model, _vad, _lang, _beam);
+        _loaded[DefaultModelFile] = _model;
+        // Load the other bundled models in the background so a language switch does not wait for a model load.
+        string dir = _modelsDir;
+        _preload = Task.Factory.StartNew(() =>
+        {
+            try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; } catch (Exception) { }
+            foreach (string file in ModelAutoSelect.BundledFiles)
+            {
+                if (!file.EndsWith(".tzf.gz", StringComparison.OrdinalIgnoreCase) || file == DefaultModelFile) continue;
+                string path = Path.Combine(dir, file);
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    AsrModel m = AsrModel.Load(path);
+                    lock (_loaded) _loaded[file] = m;
+                }
+                catch (Exception) { }
+            }
+        }, TaskCreationOptions.LongRunning);
         return _modelsDir;
     }
 
@@ -50,20 +90,17 @@ public sealed class LiveTranscriber
     {
         var output = new List<LiveEvent>();
         if (_finished || samples.IsEmpty) return output;
-        if (_session is not null)
-        {
-            Collect(_session.Push(samples), output);
-            return output;
-        }
+        if (_lid is null) Prepare();
 
-        foreach (float s in samples) _pendingDetect.Add(s);
-        _sinceDetectAttempt += samples.Length;
-        if (_pendingDetect.Count >= DetectAfterSamples && _sinceDetectAttempt >= Sr / 2)
+        if (!_settled)
+            foreach (float s in samples) _audio.Add(s);
+
+        Collect(_session!.Push(samples), output);
+
+        if (!_settled)
         {
-            _sinceDetectAttempt = 0;
-            bool force = _pendingDetect.Count >= ForceDetectSamples;
-            if (force || HasSpeech(_pendingDetect))
-                TryStart(output, final: false);
+            ApplyDetection(output, final: false);
+            MaybeStartDetection();
         }
         return output;
     }
@@ -72,45 +109,134 @@ public sealed class LiveTranscriber
     {
         var output = new List<LiveEvent>();
         if (_finished) return output;
-        if (_session is null && _pendingDetect.Count > 0)
-            TryStart(output, final: true);
+        if (_lid is null) Prepare();
+        if (!_settled)
+        {
+            if (_detection is null && _audio.Count > 0)
+                StartDetection(force: true);
+            if (_detection is not null)
+            {
+                try { _detection.Wait(); } catch (Exception) { }
+                ApplyDetection(output, final: false);
+            }
+            if (!_settled && _audio.Count > 0)
+            {
+                // Stopping: decide now on everything recorded, accepting the best supported guess.
+                StartDetection(force: true);
+                try { _detection!.Wait(); } catch (Exception) { }
+                ApplyDetection(output, final: true);
+            }
+            if (!_settled)
+            {
+                // Detection never picked a supported language: keep the default model's text.
+                _settled = true;
+                if (Choice is null && DetectionError is not null && !_defaultOutput)
+                    output.Add(new LiveEvent(LiveEventKind.DetectionFailed, DetectionError));
+            }
+            _audio.Clear();
+        }
         _finished = true;
-        if (_session is not null)
-            Collect(_session.Finish(), output);
+        Collect(_session!.Finish(), output);
         return output;
     }
 
-    void TryStart(List<LiveEvent> output, bool final)
+    void MaybeStartDetection()
     {
-        if (_lid is null || _modelsDir is null) Prepare();
-        AutoModelChoice choice;
+        if (_detection is not null || _audio.Count < _nextDetectAt) return;
+        bool force = _audio.Count >= ForceDetectSamples;
+        if (!force && !HasSpeech(_audio))
+        {
+            _nextDetectAt = _audio.Count + DetectRetrySamples;
+            return;
+        }
+        StartDetection(force);
+    }
+
+    void StartDetection(bool force)
+    {
+        float[] snapshot = _audio.ToArray();
+        LidModel lid = _lid!;
+        string dir = _modelsDir!;
+        string currentFile = _modelFile;
+        _nextDetectAt = snapshot.Length + DetectRetrySamples;
+        _detection = Task.Run(() =>
+        {
+            AutoModelChoice choice;
+            try
+            {
+                choice = ModelAutoSelect.Detect(lid, snapshot, dir);
+            }
+            catch (AutoModelException ex)
+            {
+                if (!force) return new DetectionOutcome(null, ex.Message, null, null);
+                // Forced: take the top supported language if there is one, else stay on the default model.
+                choice = BestEffort(lid, snapshot, dir);
+                if (choice is null) return new DetectionOutcome(null, ex.Message, null, null);
+            }
+            if (choice.ModelFile == currentFile)
+                return new DetectionOutcome(choice, null, null, null);
+            AsrModel model;
+            lock (_loaded) _loaded.TryGetValue(choice.ModelFile, out model!);
+            model ??= AsrModel.Load(choice.ModelPath);
+            SileroVad vad = SileroVad.Load(ModelAutoSelect.RequireFile(dir, ModelAutoSelect.VadFile));
+            return new DetectionOutcome(choice, null, model, vad);
+        });
+        if (force) _nextDetectAt = int.MaxValue;
+    }
+
+    static AutoModelChoice BestEffort(LidModel lid, float[] audio, string dir)
+    {
         try
         {
-            choice = ModelAutoSelect.Detect(_lid!, _pendingDetect.ToArray(), _modelsDir!);
+            foreach (var (lang, prob) in lid.Top(lid.Predict(audio, LidMode.Fast), 5))
+                if (ModelAutoSelect.TryMapLanguage(lang, out string file, out string code))
+                    return new AutoModelChoice(lang, prob, file, code, dir);
         }
-        catch (AutoModelException ex)
+        catch (Exception) { }
+        return null!;
+    }
+
+    void ApplyDetection(List<LiveEvent> output, bool final)
+    {
+        if (_detection is null || !_detection.IsCompleted) return;
+        DetectionOutcome outcome;
+        try { outcome = _detection.Result; }
+        catch (Exception ex) { outcome = new DetectionOutcome(null, ex.Message, null, null); }
+        _detection = null;
+
+        if (outcome.Choice is null)
         {
-            if (!final)
+            DetectionError = outcome.Error;
+            if (final || _nextDetectAt == int.MaxValue)
             {
-                // Keep listening; more speech may make the detection confident.
-                DetectionError = ex.Message;
-                return;
+                _settled = true;
+                if (!_defaultOutput && outcome.Error is not null)
+                    output.Add(new LiveEvent(LiveEventKind.DetectionFailed, outcome.Error));
             }
-            DetectionError = ex.Message;
-            output.Add(new LiveEvent(LiveEventKind.DetectionFailed, ex.Message));
             return;
         }
 
+        AutoModelChoice choice = outcome.Choice;
         DetectionError = null;
         Choice = choice;
-        _lang = choice.LanguageCode;
-        _model = AsrModel.Load(choice.ModelPath);
-        SileroVad vad = SileroVad.Load(ModelAutoSelect.RequireFile(_modelsDir!, ModelAutoSelect.VadFile));
-        _session = new AsrSession(_model, vad, _lang, _beam);
+        _settled = true;
+        bool switchModel = outcome.Model is not null || choice.LanguageCode != _lang;
+        if (switchModel)
+        {
+            if (_defaultOutput)
+                output.Add(new LiveEvent(LiveEventKind.Reset, ""));
+            _model = outcome.Model ?? _model;
+            _vad = outcome.Vad ?? _vad;
+            _modelFile = choice.ModelFile;
+            _lang = choice.LanguageCode;
+            _session = new AsrSession(_model!, _vad!, _lang, _beam);
+        }
         output.Add(new LiveEvent(LiveEventKind.Detected,
             $"{choice.DetectedLanguage} ({choice.Confidence:F2}) -> {choice.ModelFile}, lang={_lang}", choice));
-        Collect(_session.Push(_pendingDetect.ToArray()), output);
-        _pendingDetect.Clear();
+        if (switchModel)
+            Collect(_session!.Push(_audio.ToArray()), output);
+        _audio.Clear();
+        _defaultOutput = false;
     }
 
     void Collect(List<AsrEvent> events, List<LiveEvent> output)
@@ -122,10 +248,14 @@ public sealed class LiveTranscriber
             switch (ev)
             {
                 case CommitEvent c:
-                    output.Add(new LiveEvent(LiveEventKind.Commit, Join(c.Words, sep)));
+                    string ct = Join(c.Words, sep);
+                    if (!_settled && ct.Length > 0) _defaultOutput = true;
+                    output.Add(new LiveEvent(LiveEventKind.Commit, ct));
                     break;
                 case PartialEvent p:
-                    output.Add(new LiveEvent(LiveEventKind.Partial, Join(p.Open.Concat(p.Tail), sep)));
+                    string pt = Join(p.Open.Concat(p.Tail), sep);
+                    if (!_settled && pt.Length > 0) _defaultOutput = true;
+                    output.Add(new LiveEvent(LiveEventKind.Partial, pt));
                     break;
             }
         }

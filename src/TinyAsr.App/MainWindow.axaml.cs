@@ -18,6 +18,8 @@ public partial class MainWindow : Window
     string _lastPartial = "";
     bool _partialCommitted = true;
     bool _modelsReady;
+    // Commits before this recording started; a model switch (Reset) drops only this recording's commits.
+    int _recordingStart;
 
     public MainWindow()
     {
@@ -53,6 +55,7 @@ public partial class MainWindow : Window
     void OnClearClick(object? sender, RoutedEventArgs e)
     {
         _committed.Clear();
+        _recordingStart = 0;
         CommittedText.Text = "";
         PartialText.Text = "";
     }
@@ -80,9 +83,10 @@ public partial class MainWindow : Window
         _stopRequested = false;
         _lastPartial = "";
         _partialCommitted = true;
+        _recordingStart = _committed.Count;
         RecordButton.Content = "Stop recording";
         StatusText.Text = $"Recording ({_mic.Backend}). Detecting language...";
-        LanguageText.Text = "Detected language: listening...";
+        LanguageText.Text = "Detected language: listening... (starting with the Chinese model)";
         PartialText.Text = "";
 
         LiveTranscriber live = _live;
@@ -120,8 +124,8 @@ public partial class MainWindow : Window
                 if (!any) Thread.Sleep(20);
             }
             Handle(live.Finish());
-            string done = live.Choice is null
-                ? "Stopped. " + (live.DetectionError ?? "No speech was recognized.")
+            string done = live.Choice is null && live.DetectionError is not null
+                ? "Stopped. " + live.DetectionError
                 : "Stopped";
             Ui(() => StatusText.Text = done);
         }
@@ -180,6 +184,18 @@ public partial class MainWindow : Window
                         CommittedText.Text = string.Join(Environment.NewLine, _committed);
                         PartialText.Text = "";
                         CommittedScroll.ScrollToEnd();
+                    });
+                    break;
+                case LiveEventKind.Reset:
+                    // The default model was wrong: drop what it showed in this recording.
+                    Ui(() =>
+                    {
+                        if (_committed.Count > _recordingStart)
+                            _committed.RemoveRange(_recordingStart, _committed.Count - _recordingStart);
+                        CommittedText.Text = string.Join(Environment.NewLine, _committed);
+                        PartialText.Text = "";
+                        _lastPartial = "";
+                        _partialCommitted = true;
                     });
                     break;
                 case LiveEventKind.DetectionFailed:

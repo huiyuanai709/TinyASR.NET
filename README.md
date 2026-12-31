@@ -85,7 +85,7 @@ From source: `dotnet run --project src/TinyAsr.Cli -c Release -- testdata/zh16.w
 
 ## Desktop client
 
-`TinyAsr.App` is an Avalonia desktop client. Press **Start recording** to record from the microphone. After about two seconds of speech it detects the language automatically, then shows live partial text while you speak and appends committed text when an utterance ends (Silero VAD streaming session). **Stop recording** finishes the last utterance. The detected language, confidence, and chosen model are shown above the transcript.
+`TinyAsr.App` is an Avalonia desktop client. Press **Start recording** to record from the microphone. It starts recognizing immediately with the Chinese model, so live partial text appears while you speak, and detects the language in the background (from about one second of speech). If the detected language needs another model, the text from the Chinese model is replaced by replaying the recorded audio through the detected model and appends committed text when an utterance ends (Silero VAD streaming session). **Stop recording** finishes the last utterance. The detected language, confidence, and chosen model are shown above the transcript.
 
 ```bash
 dotnet run --project src/TinyAsr.App -c Release
