@@ -219,7 +219,7 @@ jobs:
           if [ "${{ runner.os }}" = "macOS" ]; then
             mkdir -p "$stage/TinyASRLive.app/Contents/MacOS"
             mv "$stage/TinyAsr.App" "$stage/TinyASRLive.app/Contents/MacOS/"
-            for lib in libSkiaSharp.dylib libHarfBuzzSharp.dylib; do
+            for lib in libSkiaSharp.dylib libHarfBuzzSharp.dylib libAvaloniaNative.dylib; do
               if [ -f "$stage/$lib" ]; then mv "$stage/$lib" "$stage/TinyASRLive.app/Contents/MacOS/"; fi
             done
             cp src/TinyAsr.App/Info.plist "$stage/TinyASRLive.app/Contents/Info.plist"
