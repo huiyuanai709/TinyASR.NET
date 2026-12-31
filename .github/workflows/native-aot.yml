@@ -1,8 +1,8 @@
 name: Native AOT packages
 
-# Builds the TinyAsr.Cli Native AOT binary for each package.
-# Native AOT folds Avx2.IsSupported / Avx512F.IsSupported into constants, so the
-# AVX2 and AVX-512 x64 builds are separate binaries.
+# Builds the TinyAsr.Cli and TinyAsr.App (Avalonia desktop client) Native AOT
+# binaries for each package, with the bundled models in models/.
+# x64 packages are AVX2 for broad compatibility.
 #
 # Runs on demand and on v* tags. A GitHub Release is created only for v* tags.
 on:
@@ -31,25 +31,17 @@ jobs:
             rid: linux-x64
             isa: avx2
             sku: linux-x64-avx2
-          - os: ubuntu-latest
-            rid: linux-x64
-            isa: avx512
-            sku: linux-x64-avx512
           # windows-latest has the VS C++ toolset Native AOT links with.
           - os: windows-latest
             rid: win-x64
             isa: avx2
             sku: win-x64-avx2
-          - os: windows-latest
-            rid: win-x64
-            isa: avx512
-            sku: win-x64-avx512
           # macos-latest is Apple Silicon. ARM64 gets no AVX setting.
           - os: macos-latest
             rid: osx-arm64
             isa: none
             sku: osx-arm64
-          # Intel Macs. Most Intel Mac CPUs have AVX2 but not AVX-512.
+          # Intel Macs.
           - os: macos-26-intel
             rid: osx-x64
             isa: avx2
@@ -97,15 +89,36 @@ jobs:
             --output "artifacts/$SKU"
           )
           # IlcInstructionSet is a single token here, so MSBuild does not split it.
-          # avx512 also raises the Vector<T> width; explicit Vector512 kernels do not need it.
           case "$ISA" in
             avx2) args+=(-p:IlcInstructionSet=avx2) ;;
-            avx512) args+=(-p:IlcInstructionSet=avx512 -p:IlcMaxVectorTBitWidth=512) ;;
             none) ;;
             *) echo "unknown isa ${ISA}" >&2; exit 1 ;;
           esac
           "${args[@]}"
           ls -la "artifacts/$SKU"
+
+      - name: Native AOT publish desktop client
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+          ISA: ${{ matrix.isa }}
+          SKU: ${{ matrix.sku }}
+        run: |
+          set -euo pipefail
+          args=(
+            dotnet publish src/TinyAsr.App/TinyAsr.App.csproj
+            --configuration Release
+            --runtime "$RID"
+            --self-contained true
+            -p:PublishAot=true
+            -p:DebugType=none
+            -p:DebugSymbols=false
+            -p:NativeDebugSymbols=false
+            --output "artifacts/app-$SKU"
+          )
+          if [ "$ISA" = "avx2" ]; then args+=(-p:IlcInstructionSet=avx2); fi
+          "${args[@]}"
+          ls -la "artifacts/app-$SKU"
 
       - name: Sign the macOS binary
         if: runner.os == 'macOS'
@@ -119,6 +132,12 @@ jobs:
           fi
           codesign --verify --verbose "$bin"
           file "$bin"
+          app="artifacts/app-${{ matrix.sku }}/TinyAsr.App"
+          chmod +x "$app"
+          if ! codesign --verify "$app" >/dev/null 2>&1; then
+            codesign --force --sign - "$app"
+          fi
+          codesign --verify --verbose "$app"
 
       - name: Check the instruction set
         if: matrix.isa != 'none'
@@ -149,7 +168,7 @@ jobs:
           code=$?
           set -e
           echo "$out"
-          if [ "$code" -ne 1 ] || ! printf '%s\n' "$out" | grep -q 'TinyAsr.Cli <model.tzf'; then
+          if [ "$code" -ne 1 ] || ! printf '%s\n' "$out" | grep -q 'TinyAsr.Cli <audio.wav>'; then
             echo "unexpected smoke result (exit ${code})" >&2
             exit 1
           fi
@@ -171,13 +190,101 @@ jobs:
           stage="artifacts/stage/tinyasr-$SKU"
           mkdir -p "$stage" dist
           cp -R "$src"/. "$stage"/
+          # Desktop client plus its Skia/HarfBuzz native libraries.
+          cp -R "artifacts/app-$SKU"/. "$stage"/
+          find "$stage" -type f \( -name '*.pdb' -o -name '*.dbg' -o -name '*.dwarf' \) -print -delete
+          find "$stage" -type d -name '*.dSYM' -prune -print -exec rm -rf {} +
           cp LICENSE README.md THIRD-PARTY-NOTICES.md "$stage"/
+          # Models are committed in the repository. Copy them from the checkout.
+          # packaging/models.sha256 pins size-independent content hashes.
+          for f in models/zh.tzf.gz models/en-es-it-pt.tzf.gz models/yue.tzf.gz models/ja.tzf.gz \
+                   models/silero_vad.onnx.gz models/tinylid.bin.gz models/tinypar.tpar.gz; do
+            if [ -L "$f" ] || [ ! -f "$f" ]; then
+              echo "missing committed model file: $f" >&2
+              exit 1
+            fi
+            gzip -t "$f"
+          done
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c packaging/models.sha256
+          else
+            shasum -a 256 -c packaging/models.sha256
+          fi
+          mkdir -p "$stage/models"
+          cp models/zh.tzf.gz models/en-es-it-pt.tzf.gz models/yue.tzf.gz models/ja.tzf.gz \
+             models/silero_vad.onnx.gz models/tinylid.bin.gz models/tinypar.tpar.gz "$stage/models/"
+          # macOS asks for microphone permission only for app bundles that carry
+          # NSMicrophoneUsageDescription, so ship the desktop client as TinyASR.app.
+          # The models directory is found by walking up from Contents/MacOS.
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            mkdir -p "$stage/TinyASR.app/Contents/MacOS"
+            mv "$stage/TinyAsr.App" "$stage/TinyASR.app/Contents/MacOS/"
+            for lib in libSkiaSharp.dylib libHarfBuzzSharp.dylib; do
+              if [ -f "$stage/$lib" ]; then mv "$stage/$lib" "$stage/TinyASR.app/Contents/MacOS/"; fi
+            done
+            cp src/TinyAsr.App/Info.plist "$stage/TinyASR.app/Contents/Info.plist"
+            chmod +x "$stage/TinyASR.app/Contents/MacOS/TinyAsr.App"
+            codesign --force --deep --sign - "$stage/TinyASR.app"
+            codesign --verify --verbose "$stage/TinyASR.app"
+            grep -q NSMicrophoneUsageDescription "$stage/TinyASR.app/Contents/Info.plist"
+          fi
           if command -v zip >/dev/null 2>&1; then
             (cd artifacts/stage && zip -r "../../dist/tinyasr-$SKU.zip" "tinyasr-$SKU")
           else
             pwsh -NoLogo -NoProfile -Command "Compress-Archive -Path 'artifacts/stage/tinyasr-$SKU' -DestinationPath 'dist/tinyasr-$SKU.zip' -Force"
           fi
           ls -la dist
+          rm -rf artifacts/check && mkdir -p artifacts/check
+          if command -v python3 >/dev/null 2>&1; then py=python3; else py=python; fi
+          "$py" -m zipfile -e "dist/tinyasr-$SKU.zip" artifacts/check
+          listing="$(cd artifacts/check && find . -type f | sed 's|^\./||' | sort)"
+          echo "$listing"
+          for name in zh.tzf.gz en-es-it-pt.tzf.gz yue.tzf.gz ja.tzf.gz silero_vad.onnx.gz tinylid.bin.gz tinypar.tpar.gz; do
+            printf '%s\n' "$listing" | grep -qx "tinyasr-$SKU/models/$name" || { echo "package is missing models/$name" >&2; exit 1; }
+            cmp "models/$name" "artifacts/check/tinyasr-$SKU/models/$name"
+          done
+
+      - name: Smoke automatic model selection from the package
+        shell: bash
+        env:
+          SKU: ${{ matrix.sku }}
+          RID: ${{ matrix.rid }}
+        run: |
+          set -euo pipefail
+          root="artifacts/check/tinyasr-$SKU"
+          if [ "$RID" = "win-x64" ]; then
+            cli="$root/TinyAsr.Cli.exe"; app="$root/TinyAsr.App.exe"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            cli="$root/TinyAsr.Cli"; app="$root/TinyASR.app/Contents/MacOS/TinyAsr.App"
+          else
+            cli="$root/TinyAsr.Cli"; app="$root/TinyAsr.App"
+          fi
+          chmod +x "$cli" "$app" || true
+          # Run from another directory so the models must be found next to the executable.
+          work="$RUNNER_TEMP/tinyasr-smoke"
+          rm -rf "$work" && mkdir -p "$work"
+          for f in zh16 en16 yue16 ja16; do cp "testdata/$f.wav" "$work/"; done
+          cd "$work"
+          cli="$GITHUB_WORKSPACE/$cli"; app="$GITHUB_WORKSPACE/$app"
+          expected_text() {
+            case "$1" in
+              zh16) printf '%s' "不要问你的国家能为你做什么，而要问你能为你的国家做什么。" ;;
+              en16) printf '%s' "Ask not what your country can do for you. Ask what you can do for your country." ;;
+              yue16) printf '%s' "唔好問國家可以為你做咩，而係要問你可以為國家做咩？" ;;
+              ja16) printf '%s' "国があなたのために何ができるかを問うのではなく、あなたが国のために何ができるかを問いなさい。" ;;
+            esac
+          }
+          for f in zh16 en16 yue16 ja16; do
+            out="$("$cli" "$f.wav" --beam 4)"
+            echo "$out"
+            printf '%s\n' "$out" | grep -q 'detected language:'
+            printf '%s\n' "$out" | grep -qF "$(expected_text "$f")"
+            "$cli" --session "$f.wav" --beam 4 | grep -q '^commit: '
+          done
+          # Desktop client: same streaming path as the window, fed in 100 ms chunks.
+          # A Windows GUI binary may not attach to the console, so check the exit code.
+          "$app" --transcribe-wav zh16.wav
+          "$app" --transcribe-wav ja16.wav
 
       - uses: actions/upload-artifact@v4
         with:
@@ -208,9 +315,7 @@ jobs:
           cd dist
           files=(
             tinyasr-linux-x64-avx2.zip
-            tinyasr-linux-x64-avx512.zip
             tinyasr-win-x64-avx2.zip
-            tinyasr-win-x64-avx512.zip
             tinyasr-osx-arm64.zip
             tinyasr-osx-x64-avx2.zip
           )

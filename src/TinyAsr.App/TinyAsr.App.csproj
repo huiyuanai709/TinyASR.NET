@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>TinyAsr.App</RootNamespace>
+    <AssemblyName>TinyAsr.App</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <PublishAot>false</PublishAot>
+  </PropertyGroup>
+
+  <!-- Same rule as the CLI: x64 Native AOT defaults to AVX2 so the AVX2 kernels stay. -->
+  <PropertyGroup Condition="'$(PublishAot)' == 'true' and $([System.String]::Copy('$(RuntimeIdentifier)').EndsWith('-x64'))">
+    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == ''">avx2</IlcInstructionSet>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.22" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.22" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.22" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.22" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TinyAsr\TinyAsr.csproj" />
+  </ItemGroup>
+</Project>

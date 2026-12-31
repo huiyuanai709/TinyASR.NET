@@ -14,3 +14,12 @@ models/*.meta.json
 models/*.bin*
 models/*.tpar*
 models-link
+
+# Compressed models shipped in the Native AOT packages are tracked.
+!models/zh.tzf.gz
+!models/en-es-it-pt.tzf.gz
+!models/yue.tzf.gz
+!models/ja.tzf.gz
+!models/silero_vad.onnx.gz
+!models/tinylid.bin.gz
+!models/tinypar.tpar.gz

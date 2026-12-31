@@ -1,0 +1,7 @@
+5c381dab6ed388ac485c957835e3fe0d67edaebf00c98163b0666dabab478eea  models/zh.tzf.gz
+a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7  models/ja.tzf.gz
+7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20  models/en-es-it-pt.tzf.gz
+8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e  models/yue.tzf.gz
+4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13  models/silero_vad.onnx.gz
+3c5a84e8ef21c8245f07a9fe1f3ea2c0bf1366b2a2db7ecc26668d491ecf8e79  models/tinylid.bin.gz
+e8b35212b43fd673de7fd86ced813fe44a2b126132a52b1c394d227e04917f4c  models/tinypar.tpar.gz

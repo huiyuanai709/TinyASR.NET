@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/TinyAsr/TinyAsr.csproj" />
     <Project Path="src/TinyAsr.Cli/TinyAsr.Cli.csproj" />
+    <Project Path="src/TinyAsr.App/TinyAsr.App.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/TinyAsr.Tests/TinyAsr.Tests.csproj" />

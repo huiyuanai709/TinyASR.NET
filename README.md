@@ -30,23 +30,19 @@ Remaining gaps:
 
 ## Models
 
-Do not commit the large packs. Download from the upstream repo or Hugging Face:
+The compressed models are committed in [`models/`](models/) and are included in every Native AOT package:
 
-```bash
-# example: Chinese (TZF6) and Romance (TZF3)
-mkdir -p models
-curl -L -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
-  -o models/zh.tzf.gz \
-  https://api.github.com/repos/dkaraush/tinyasr/contents/models/zh.tzf.gz
-curl -L -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
-  -o models/en-es-it-pt.tzf.gz \
-  https://api.github.com/repos/dkaraush/tinyasr/contents/models/en-es-it-pt.tzf.gz
-curl -L -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
-  -o models/silero_vad.onnx.gz \
-  https://api.github.com/repos/dkaraush/tinyasr/contents/models/silero_vad.onnx.gz
-```
+| File | Purpose |
+| --- | --- |
+| `models/zh.tzf.gz` | Chinese (`zh-Hans`, `zh-Hant`) |
+| `models/en-es-it-pt.tzf.gz` | English, Spanish, Italian, Portuguese |
+| `models/yue.tzf.gz` | Cantonese |
+| `models/ja.tzf.gz` | Japanese |
+| `models/silero_vad.onnx.gz` | Silero VAD for streaming sessions |
+| `models/tinylid.bin.gz` | tinylid spoken-language identification |
+| `models/tinypar.tpar.gz` | tinypar paragraph model |
 
-Or from [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) when the `.tzf.gz` files are published there.
+They come from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr/tree/main/models). The CLI and the desktop client look for `models/` next to the executable first, then in the current directory and its parents.
 
 ## Library
 
@@ -70,34 +66,59 @@ Audio must be **16 kHz mono PCM WAV (s16)**.
 
 ## CLI
 
-```bash
-# one-shot (beam defaults to 4)
-dotnet run --project src/TinyAsr.Cli -c Release -- models/en-es-it-pt.tzf.gz audio.wav en
-dotnet run --project src/TinyAsr.Cli -c Release -- models/en-es-it-pt.tzf.gz audio.wav en --beam 1
+Without a model argument, the CLI detects the spoken language with tinylid and picks the matching bundled model. It prints the detected language, the confidence, and the chosen model. If the language is `other`/`nospeech`, unsupported (anything other than zh, en, es, it, pt, yue, ja), or below confidence 0.5, it exits with code 2 and an error instead of guessing.
 
-# streaming session (Silero VAD + partials)
-dotnet run --project src/TinyAsr.Cli -c Release -- --session models/en-es-it-pt.tzf.gz models/silero_vad.onnx.gz audio.wav en
+```bash
+# automatic model selection (beam defaults to 4)
+TinyAsr.Cli audio.wav
+TinyAsr.Cli audio.wav --beam 1
+
+# streaming session, automatic model selection and bundled Silero VAD
+TinyAsr.Cli --session audio.wav
+
+# explicit model (unchanged)
+TinyAsr.Cli models/en-es-it-pt.tzf.gz audio.wav en
+TinyAsr.Cli --session models/en-es-it-pt.tzf.gz models/silero_vad.onnx.gz audio.wav en
+```
+
+From source: `dotnet run --project src/TinyAsr.Cli -c Release -- testdata/zh16.wav`.
+
+## Desktop client
+
+`TinyAsr.App` is an Avalonia desktop client. Press **Start recording** to record from the microphone. After about two seconds of speech it detects the language automatically, then shows live partial text while you speak and appends committed text when an utterance ends (Silero VAD streaming session). **Stop recording** finishes the last utterance. The detected language, confidence, and chosen model are shown above the transcript.
+
+```bash
+dotnet run --project src/TinyAsr.App -c Release
+```
+
+Microphone capture uses PulseAudio/PipeWire (`libpulse-simple`, falling back to ALSA) on Linux, winmm on Windows, and Audio Queue on macOS. On macOS the packaged client is `TinyASR.app`, which declares `NSMicrophoneUsageDescription`; allow microphone access when asked. If the microphone cannot be opened, the status line shows the error.
+
+Headless checks:
+
+```bash
+TinyAsr.App --transcribe-wav audio.wav   # feeds the wav in 100 ms chunks through the live path
+TinyAsr.App --mic-check 2               # opens the microphone for 2 seconds and reports captured samples
 ```
 
 ## Native AOT packages
 
-The [Native AOT packages](.github/workflows/native-aot.yml) workflow builds self-contained `TinyAsr.Cli` binaries. Run it from the Actions tab (**Run workflow**), or push a `v*` tag to also attach the zips and `SHA256SUMS.txt` to a GitHub Release.
+The [Native AOT packages](.github/workflows/native-aot.yml) workflow builds self-contained Native AOT binaries. Run it from the Actions tab (**Run workflow**), or push a `v*` tag to also attach the zips and `SHA256SUMS.txt` to a GitHub Release.
 
 | Package | Platform | CPU requirement |
 | --- | --- | --- |
 | `tinyasr-linux-x64-avx2` | Linux x64 | AVX2 |
-| `tinyasr-linux-x64-avx512` | Linux x64 | AVX-512 |
 | `tinyasr-win-x64-avx2` | Windows x64 | AVX2 |
-| `tinyasr-win-x64-avx512` | Windows x64 | AVX-512 |
 | `tinyasr-osx-arm64` | macOS, Apple Silicon | Apple Silicon |
 | `tinyasr-osx-x64-avx2` | macOS, Intel | AVX2 |
 
-Native AOT decides at compile time whether AVX2 or AVX-512 is available, so the x64 builds are separate binaries. Use the AVX-512 package only on a CPU that supports AVX-512; otherwise use AVX2. Models are not included (see [Models](#models)).
+The x64 packages are Native AOT builds for AVX2, which runs on any x64 CPU with AVX2. Each package contains the `TinyAsr.Cli` command-line tool, the `TinyAsr.App` desktop client (`TinyASR.app` on macOS) with its SkiaSharp/HarfBuzz native libraries, and the bundled `models/` directory, so neither program needs a model argument.
 
 ```bash
 unzip tinyasr-linux-x64-avx2.zip
 cd tinyasr-linux-x64-avx2
+./TinyAsr.Cli audio.wav --beam 4          # language and model detected automatically
 ./TinyAsr.Cli models/zh.tzf.gz audio.wav zh-Hans --beam 4
+./TinyAsr.App                            # desktop client
 ```
 
 On Windows run `TinyAsr.Cli.exe`. On macOS, if Gatekeeper blocks the downloaded binary, clear the quarantine flag with `xattr -d com.apple.quarantine TinyAsr.Cli`.
@@ -118,6 +139,7 @@ Load (EN pack) ~0.6 s; one-shot decode ~3.5 s on this Linux box (Release, packed
 ```
 src/TinyAsr/          library (net11.0)
 src/TinyAsr.Cli/      console
+src/TinyAsr.App/      Avalonia desktop client (microphone, live text)
 tests/TinyAsr.Tests/  xunit
 ```
 

@@ -6,12 +6,36 @@ using TinyAsr.Vad;
 static int Usage()
 {
     Console.Error.WriteLine("usage:");
+    Console.Error.WriteLine("  TinyAsr.Cli <audio.wav> [lang] [--beam N]");
+    Console.Error.WriteLine("      detects the language with tinylid and picks the bundled model automatically");
     Console.Error.WriteLine("  TinyAsr.Cli <model.tzf[.gz]> <audio.wav> [lang] [--beam N]");
+    Console.Error.WriteLine("  TinyAsr.Cli --session <audio.wav> [lang] [--beam N]");
+    Console.Error.WriteLine("      streaming session with automatic model selection and the bundled Silero VAD");
     Console.Error.WriteLine("  TinyAsr.Cli --session <model.tzf[.gz]> <vad.onnx[.gz]> <audio.wav> [lang] [--beam N]");
     return 1;
 }
 
-if (args.Length < 2) return Usage();
+static bool IsModelPath(string p)
+    => p.EndsWith(".tzf", StringComparison.OrdinalIgnoreCase)
+    || p.EndsWith(".tzf.gz", StringComparison.OrdinalIgnoreCase);
+
+static bool IsVadPath(string p)
+    => p.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase)
+    || p.EndsWith(".onnx.gz", StringComparison.OrdinalIgnoreCase);
+
+// Detects the language and returns the model path and language code to use.
+static (string ModelPath, string Lang)? AutoSelect(string wavPath, string requestedLang)
+{
+    string dir = ModelAutoSelect.RequireModelsDirectory();
+    float[] audio = WavReader.ReadMono16k(wavPath);
+    AutoModelChoice choice = ModelAutoSelect.Detect(audio, dir);
+    string lang = requestedLang.Length > 0 ? requestedLang : choice.LanguageCode;
+    Console.WriteLine($"detected language: {choice.DetectedLanguage} (confidence {choice.Confidence:F3})");
+    Console.WriteLine($"chosen model: {choice.ModelPath} (lang={lang})");
+    return (choice.ModelPath, lang);
+}
+
+if (args.Length < 1) return Usage();
 
 int beam = AsrModel.DefaultBeam;
 var positional = new List<string>();
@@ -23,13 +47,31 @@ for (int i = 0; i < args.Length; i++)
         positional.Add(args[i]);
 }
 
-if (positional.Count >= 1 && positional[0] == "--session")
+if (positional.Count == 0) return Usage();
+
+try
 {
-    if (positional.Count < 4) return Usage();
-    string modelPath = positional[1];
-    string vadPath = positional[2];
-    string wavPath = positional[3];
-    string lang = positional.Count > 4 ? positional[4] : "";
+if (positional[0] == "--session")
+{
+    string modelPath, vadPath, wavPath, lang;
+    if (positional.Count >= 4 && (IsModelPath(positional[1]) || IsVadPath(positional[2])))
+    {
+        modelPath = positional[1];
+        vadPath = positional[2];
+        wavPath = positional[3];
+        lang = positional.Count > 4 ? positional[4] : "";
+    }
+    else if (positional.Count >= 2 && positional.Count <= 3)
+    {
+        wavPath = positional[1];
+        string requested = positional.Count > 2 ? positional[2] : "";
+        var picked = AutoSelect(wavPath, requested);
+        if (picked is null) return 2;
+        modelPath = picked.Value.ModelPath;
+        lang = picked.Value.Lang;
+        vadPath = ModelAutoSelect.RequireFile(ModelAutoSelect.RequireModelsDirectory(), ModelAutoSelect.VadFile);
+    }
+    else return Usage();
 
     Console.WriteLine($"loading {modelPath} + {vadPath} ...");
     var sw = Stopwatch.StartNew();
@@ -63,11 +105,24 @@ if (positional.Count >= 1 && positional[0] == "--session")
     return 0;
 }
 
-if (positional.Count < 2) return Usage();
 {
-    string modelPath = positional[0];
-    string wavPath = positional[1];
-    string lang = positional.Count > 2 ? positional[2] : "";
+    string modelPath, wavPath, lang;
+    if (positional.Count >= 2 && (IsModelPath(positional[0]) || (!File.Exists(positional[0]) && File.Exists(positional[1]) && !positional[0].EndsWith(".wav", StringComparison.OrdinalIgnoreCase))))
+    {
+        modelPath = positional[0];
+        wavPath = positional[1];
+        lang = positional.Count > 2 ? positional[2] : "";
+    }
+    else if (positional.Count <= 2)
+    {
+        wavPath = positional[0];
+        string requested = positional.Count > 1 ? positional[1] : "";
+        var picked = AutoSelect(wavPath, requested);
+        if (picked is null) return 2;
+        modelPath = picked.Value.ModelPath;
+        lang = picked.Value.Lang;
+    }
+    else return Usage();
 
     Console.WriteLine($"loading {modelPath} ...");
     var sw = Stopwatch.StartNew();
@@ -78,4 +133,10 @@ if (positional.Count < 2) return Usage();
     string text = model.Transcribe(wavPath, lang, beam);
     Console.WriteLine($"transcript beam={beam} ({sw.Elapsed.TotalSeconds:F2}s): {text}");
     return 0;
+}
+}
+catch (AutoModelException ex)
+{
+    Console.Error.WriteLine("error: " + ex.Message);
+    return 2;
 }
