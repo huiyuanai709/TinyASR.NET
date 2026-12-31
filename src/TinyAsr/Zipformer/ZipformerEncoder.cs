@@ -64,7 +64,7 @@ sealed class FeedForward
         float[] o = _out.ApplyPooled(h.AsSpan(0, t * _inp.N), t);
         try
         {
-            TensorUtil.Add(x, o.AsSpan(0, t * _out.N));
+            TensorUtil.Add(x.Slice(0, t * _out.N), o.AsSpan(0, t * _out.N));
         }
         finally
         {
@@ -168,7 +168,7 @@ sealed class SelfAttn
             }
         }
         float[] y = _out.ApplyPooled(o.AsSpan(0, t * _heads * d), t);
-        TensorUtil.Add(x, y.AsSpan(0, t * _out.N));
+        TensorUtil.Add(x.Slice(0, t * _out.N), y.AsSpan(0, t * _out.N));
         BufPool.Return(o);
         BufPool.Return(y);
         BufPool.Return(vin);
@@ -208,11 +208,10 @@ sealed class NonlinAttn
                 if (a == 0f) continue;
                 SimdOps.AddScaled(oi, xs.AsSpan(j * hid, hid), a);
             }
-            for (int c = 0; c < hid; c++)
-                oi[c] *= z[i * 3 * hid + 2 * hid + c];
+            SimdOps.Multiply(oi, oi, z.AsSpan(i * 3 * hid + 2 * hid, hid));
         }
         float[] y = _out.ApplyPooled(o.AsSpan(0, t * hid), t);
-        TensorUtil.Add(x, y.AsSpan(0, t * _out.N));
+        TensorUtil.Add(x.Slice(0, t * _out.N), y.AsSpan(0, t * _out.N));
         BufPool.Return(z);
         BufPool.Return(xsNew);
         if (!ReferenceEquals(xs, xsNew)) BufPool.Return(xs);
@@ -248,8 +247,11 @@ sealed class ConvModule
         {
         for (int i = 0; i < t; i++)
         {
+            Span<float> gi = g.AsSpan(i * d, d);
+            ReadOnlySpan<float> gate = z.AsSpan(i * 2 * d + d, d);
             for (int c = 0; c < d; c++)
-                g[i * d + c] = z[i * 2 * d + c] * Acts.Sigmoid(z[i * 2 * d + d + c]);
+                gi[c] = Acts.Sigmoid(gate[c]);
+            SimdOps.Multiply(gi, gi, z.AsSpan(i * 2 * d, d));
         }
         pad.AsSpan(0, (lp + t) * d).Clear();
         if (cache is not null && cache.Length >= lp * d)
@@ -259,6 +261,7 @@ sealed class ConvModule
             Array.Copy(pad, (lp + t) * d - lp * d, cache, 0, lp * d);
         int half = lp + 1;
         yo.AsSpan(0, t * d).Clear();
+        float[] scaleTmp = BufPool.Rent(d);
         for (int i = 0; i < t; i++)
         {
             Span<float> yi = yo.AsSpan(i * d, d);
@@ -277,17 +280,22 @@ sealed class ConvModule
             if (t < k) { l = i; rr = k - t + i; }
             else { l = i < k ? i : null; rr = i >= t - k ? i - (t - k) : null; }
 
+            Span<float> scv = btmp.AsSpan(0, d); // reuse after chunk conv is folded below
+            // Build per-channel scale, multiply by chunk output, then add into yi.
             for (int c = 0; c < d; c++)
             {
                 float sc = 1f;
                 if (l is int lj) sc += _scale[(0 * k + lj) * d + c];
                 if (rr is int rj) sc += _scale[(1 * k + rj) * d + c];
-                yi[c] += btmp[c] * sc;
+                scaleTmp[c] = sc;
             }
+            SimdOps.Multiply(scv, btmp.AsSpan(0, d), scaleTmp.AsSpan(0, d));
+            SimdOps.AddScaled(yi, scv, 1f);
         }
+        BufPool.Return(scaleTmp);
         Acts.SwooshR(yo.AsSpan(0, t * d));
         float[] y = _out.ApplyPooled(yo.AsSpan(0, t * d), t);
-        TensorUtil.Add(x, y.AsSpan(0, t * _out.N));
+        TensorUtil.Add(x.Slice(0, t * _out.N), y.AsSpan(0, t * _out.N));
         BufPool.Return(y);
         }
         finally
@@ -328,8 +336,9 @@ sealed class Layer
 
     public void Forward(float[] x, int t, int left, ReadOnlySpan<bool> masked, ReadOnlySpan<float> pe, LayerState? st = null)
     {
-        float[] orig = BufPool.Rent(x.Length);
-        x.AsSpan().CopyTo(orig);
+        int n = t * _bypass.Length;
+        float[] orig = BufPool.Rent(n);
+        x.AsSpan(0, n).CopyTo(orig);
         int tk = left + t;
         float[] w = _attn.Apply(x, t, left, masked, pe, st?.Key);
         try
@@ -339,12 +348,12 @@ sealed class Layer
             _sa1.AddTo(x, t, w, tk, st?.Val1);
             _conv1.AddTo(x, t, st?.Conv1);
             _ff2.AddTo(x, t);
-            TensorUtil.Bypass(orig.AsSpan(0, x.Length), x, _bypassMid);
+            TensorUtil.Bypass(orig.AsSpan(0, n), x.AsSpan(0, n), _bypassMid);
             _sa2.AddTo(x, t, w, tk, st?.Val2);
             _conv2.AddTo(x, t, st?.Conv2);
             _ff3.AddTo(x, t);
-            _norm.Apply(x);
-            TensorUtil.Bypass(orig.AsSpan(0, x.Length), x, _bypass);
+            _norm.Apply(x.AsSpan(0, n));
+            TensorUtil.Bypass(orig.AsSpan(0, n), x.AsSpan(0, n), _bypass);
         }
         finally
         {
@@ -375,19 +384,21 @@ sealed class Stack
             Run(Layers, x, t, left, masked, posDim, states);
             return;
         }
-        float[] orig = BufPool.Rent(x.Length);
-        x.AsSpan().CopyTo(orig);
-        var (y, dt) = Downsample(x, t, d, Down);
+        int nFull = t * d;
+        float[] orig = BufPool.Rent(nFull);
+        x.AsSpan(0, nFull).CopyTo(orig);
+        var (y, dt, yPooled) = Downsample(x, t, d, Down);
         bool[] m2 = new bool[left + dt];
         Array.Copy(masked, 0, m2, 0, left);
         Run(Layers, y, dt, left, m2, posDim, states);
         float[] up = BufPool.Rent(t * d);
         for (int i = 0; i < t; i++)
             Array.Copy(y, (i / Ds) * d, up, i * d, d);
-        TensorUtil.Bypass(orig.AsSpan(0, x.Length), up.AsSpan(0, t * d), Combine);
-        Array.Copy(up, x, Math.Min(x.Length, t * d));
+        TensorUtil.Bypass(orig.AsSpan(0, nFull), up.AsSpan(0, t * d), Combine);
+        up.AsSpan(0, nFull).CopyTo(x.AsSpan(0, nFull));
         BufPool.Return(up);
         BufPool.Return(orig);
+        if (yPooled) BufPool.Return(y);
     }
 
     static void Run(List<Layer> layers, float[] x, int t, int left, bool[] masked, int posDim, LayerState[]? states)
@@ -401,11 +412,12 @@ sealed class Stack
         BufPool.Return(pe);
     }
 
-    static (float[] y, int dt) Downsample(float[] x, int t, int d, float[] w)
+    static (float[] y, int dt, bool pooled) Downsample(float[] x, int t, int d, float[] w)
     {
         int ds = w.Length;
         int dt = (t + ds - 1) / ds;
-        float[] y = new float[dt * d];
+        float[] y = BufPool.Rent(dt * d);
+        y.AsSpan(0, dt * d).Clear();
         for (int i = 0; i < dt; i++)
         {
             Span<float> yi = y.AsSpan(i * d, d);
@@ -415,7 +427,7 @@ sealed class Stack
                 SimdOps.AddScaled(yi, x.AsSpan(src * d, d), w[u]);
             }
         }
-        return (y, dt);
+        return (y, dt, true);
     }
 }
 
@@ -498,8 +510,8 @@ sealed class Embed
 
     public float[] Finish(float[] z, int t)
     {
-        float[] y = _out.Apply(z, t);
-        _norm.Apply(y);
+        float[] y = _out.ApplyPooled(z, t);
+        _norm.Apply(y.AsSpan(0, t * _out.N));
         return y;
     }
 

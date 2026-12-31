@@ -415,10 +415,11 @@ sealed class ZapConv
 
         float[] h = BufPool.Rent(t * d);
         float[] cumsum = BufPool.Rent(d);
+        float[] meanTmp = BufPool.Rent(d);
         cumsum.AsSpan(0, d).Clear();
         for (int i = 0; i < t; i++)
         {
-            for (int c = 0; c < d; c++) cumsum[c] += xPart[i * d + c];
+            SimdOps.AddScaled(cumsum.AsSpan(0, d), xPart.AsSpan(i * d, d), 1f);
             float invN = 1f / (i + 1);
             Span<float> dst = h.AsSpan(i * d, d);
             dst.Clear();
@@ -430,8 +431,12 @@ sealed class ZapConv
                 ReadOnlySpan<float> xx = xPart.AsSpan(ti * d, d);
                 SimdOps.AddProduct(dst, ww, xx);
             }
-            for (int c = 0; c < d; c++)
-                dst[c] = (dst[c] + cumsum[c] * invN * _wmW[c]) * yGate[i * d + c];
+            Span<float> mean = meanTmp.AsSpan(0, d);
+            cumsum.AsSpan(0, d).CopyTo(mean);
+            SimdOps.ScaleInPlace(mean, invN);
+            SimdOps.Multiply(mean, mean, _wmW.AsSpan(0, d));
+            SimdOps.AddScaled(dst, mean, 1f);
+            SimdOps.Multiply(dst, dst, yGate.AsSpan(i * d, d));
         }
         Acts.Silu(h.AsSpan(0, t * d));
         float[] result = _outProj.ApplyPooled(h.AsSpan(0, t * d), t);
@@ -441,6 +446,7 @@ sealed class ZapConv
         BufPool.Return(yGate);
         BufPool.Return(h);
         BufPool.Return(cumsum);
+        BufPool.Return(meanTmp);
         return result;
     }
 }
@@ -512,11 +518,10 @@ sealed class ZapAttn
             float invN = 1f / (i + 1);
             Span<float> vi = vAll.AsSpan(i * vdim, vdim);
             Span<float> wi = wm.AsSpan(i * vdim, vdim);
-            for (int c = 0; c < vdim; c++)
-            {
-                cumsum[c] += vi[c];
-                wi[c] = cumsum[c] * invN * _wmW[c];
-            }
+            SimdOps.AddScaled(cumsum.AsSpan(0, vdim), vi, 1f);
+            cumsum.AsSpan(0, vdim).CopyTo(wi);
+            SimdOps.ScaleInPlace(wi, invN);
+            SimdOps.Multiply(wi, wi, _wmW.AsSpan(0, vdim));
         }
 
         float kScale = 1f / MathF.Sqrt(qd);
@@ -536,8 +541,9 @@ sealed class ZapAttn
                 for (int i = 0; i < t; i++)
                 {
                     int row = i * qkpDim;
-                    for (int c = 0; c < qd; c++)
-                        qh[i * qd + c] = qkp[row + hi * qd + c] * kScale;
+                    Span<float> qrow = qh.AsSpan(i * qd, qd);
+                    qkp.AsSpan(row + hi * qd, qd).CopyTo(qrow);
+                    SimdOps.ScaleInPlace(qrow, kScale);
                     Array.Copy(qkp, row + 2 * qdim + hi * pd, ph, i * pd, pd);
                 }
 

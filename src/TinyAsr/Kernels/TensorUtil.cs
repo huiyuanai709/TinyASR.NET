@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using TinyAsr.Tzf;
 
 namespace TinyAsr.Kernels;
@@ -137,14 +140,38 @@ public sealed class BiasNorm
         for (int i = 0; i < t; i++)
         {
             Span<float> row = x.Slice(i * dim, dim);
-            double sum = 0;
-            for (int c = 0; c < dim; c++)
-            {
-                float diff = row[c] - _bias[c];
-                sum += diff * diff;
-            }
+            double sum = SumSquaresDiff(row, _bias);
             float inv = _scale / MathF.Sqrt((float)(sum / dim));
             SimdOps.ScaleInPlace(row, inv);
         }
+    }
+
+    static double SumSquaresDiff(ReadOnlySpan<float> row, ReadOnlySpan<float> bias)
+    {
+        int dim = bias.Length;
+        int c = 0;
+        double sum = 0;
+        if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated && dim >= 8)
+        {
+            var acc = System.Runtime.Intrinsics.Vector256<double>.Zero;
+            ref float rr = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(row);
+            ref float br = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(bias);
+            for (; c <= dim - 8; c += 8)
+            {
+                var v = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.CompilerServices.Unsafe.Add(ref rr, c));
+                var b = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.CompilerServices.Unsafe.Add(ref br, c));
+                var diff = System.Runtime.Intrinsics.Vector256.Subtract(v, b);
+                var (lo, hi) = System.Runtime.Intrinsics.Vector256.Widen(diff);
+                acc = System.Runtime.Intrinsics.Vector256.Add(acc, System.Runtime.Intrinsics.Vector256.Multiply(lo, lo));
+                acc = System.Runtime.Intrinsics.Vector256.Add(acc, System.Runtime.Intrinsics.Vector256.Multiply(hi, hi));
+            }
+            sum = System.Runtime.Intrinsics.Vector256.Sum(acc);
+        }
+        for (; c < dim; c++)
+        {
+            float diff = row[c] - bias[c];
+            sum += diff * diff;
+        }
+        return sum;
     }
 }

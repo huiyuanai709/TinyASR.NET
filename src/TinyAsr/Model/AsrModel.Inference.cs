@@ -49,7 +49,9 @@ public sealed partial class AsrModel
         float[] feats = _fbank.Frames(audio, 0, nFeat);
         var (enc, te) = EncodeFull(feats, nFeat, lang);
         BufPool.Return(feats);
-        return Search(enc, te, lang, beam, ctx);
+        var toks = Search(enc, te, lang, beam, ctx);
+        if (_zap is null) BufPool.Return(enc);
+        return toks;
     }
 
 
@@ -63,7 +65,9 @@ public sealed partial class AsrModel
         float[] feats = _fbank.Frames(audio, 0, nFeat);
         var (enc, te) = EncodeFull(feats, nFeat, lang);
         BufPool.Return(feats);
-        return HeadOn(enc, te, lang);
+        var head = HeadOn(enc, te, lang);
+        if (_zap is null && enc.Length > 0) BufPool.Return(enc);
+        return head;
     }
 
     public float? EouProb(float[] turnAudio, int lang) => FullHead(turnAudio, lang).Eou;
@@ -120,7 +124,9 @@ public sealed partial class AsrModel
         for (int i = 0; i < tc; i++)
             for (int c = 0; c < lv.Length; c++)
                 e[i * lv.Length + c] += lv[c];
-        return Encode(e, tc);
+        var encoded = Encode(e, tc);
+        BufPool.Return(e);
+        return encoded;
     }
 
     internal (float[] enc, int te) EncodeZapStream(float[] feats, int t, int lang)
@@ -132,6 +138,7 @@ public sealed partial class AsrModel
     (float[] enc, int te) Encode(float[] x, int t, List<LayerState[]>? states = null, ReadOnlySpan<bool> masked = default)
     {
         var outs = new float[_stacks.Count][];
+        var rented = new List<float[]>();
         float[] cur = x;
         int cd = _stacks[0].Dim;
         int left = states is null ? 0 : _left;
@@ -140,7 +147,9 @@ public sealed partial class AsrModel
             Stack st = _stacks[s];
             if (st.Dim != cd)
             {
-                float[] y = new float[t * st.Dim];
+                float[] y = BufPool.Rent(t * st.Dim);
+                rented.Add(y);
+                y.AsSpan(0, t * st.Dim).Clear();
                 int m = Math.Min(st.Dim, cd);
                 for (int i = 0; i < t; i++) Array.Copy(cur, i * cd, y, i * st.Dim, m);
                 cur = y;
@@ -183,6 +192,7 @@ public sealed partial class AsrModel
         }
         var down = Downsample(full.AsSpan(0, t * od), t, od, _outDown);
         BufPool.Return(full);
+        foreach (float[] buf in rented) BufPool.Return(buf);
         return down;
     }
 
@@ -190,7 +200,8 @@ public sealed partial class AsrModel
     {
         int ds = w.Length;
         int dt = (t + ds - 1) / ds;
-        float[] y = new float[dt * d];
+        float[] y = BufPool.Rent(dt * d);
+        y.AsSpan(0, dt * d).Clear();
         for (int i = 0; i < dt; i++)
         {
             Span<float> yi = y.AsSpan(i * d, d);
@@ -493,7 +504,26 @@ public sealed partial class AsrModel
             foreach ((float score, int hi, int k, float lp) in cand)
             {
                 uint id = ids[k];
-                Hyp hy = hyps[hi].Clone();
+                // Blank does not change decoder state. Share that immutable-until-later state
+                // only for the blank child, and only by giving it the parent object after
+                // non-blank children have cloned. Handled below.
+                Hyp hy = id == 0 ? hyps[hi] : hyps[hi].Clone();
+                if (id == 0)
+                {
+                    // Parent may also be expanded into other children, and a later frame mutates
+                    // decoder state. Copy the hypothesis shell but share decoder arrays only if
+                    // this blank is the sole continuation. Safer: clone tokens, share decoder
+                    // state because blank never calls Advance, and parent is discarded after
+                    // this frame. Other children already cloned decoder state.
+                    hy = new Hyp
+                    {
+                        Dec = hyps[hi].Dec,
+                        LogP = hyps[hi].LogP,
+                        Toks = new List<AsrToken>(hyps[hi].Toks),
+                        Pending = hyps[hi].Pending,
+                        Ctx = hyps[hi].Ctx,
+                    };
+                }
                 hy.LogP = score;
                 if (id != 0)
                 {
@@ -630,7 +660,22 @@ public sealed partial class AsrModel
                     foreach ((float score, int k, int d) in cand)
                     {
                         uint id = ids[k];
-                        Hyp nhy = hy.Clone();
+                        Hyp nhy;
+                        if (id == 0)
+                        {
+                            // Blank leaves decoder state unchanged, and the parent is not kept.
+                            // Share decoder state; copy the token list so a later emission cannot
+                            // mutate another hypothesis.
+                            nhy = new Hyp
+                            {
+                                Dec = hy.Dec,
+                                LogP = hy.LogP,
+                                Toks = new List<AsrToken>(hy.Toks),
+                                Pending = hy.Pending,
+                                Ctx = hy.Ctx,
+                            };
+                        }
+                        else nhy = hy.Clone();
                         nhy.LogP = score;
                         if (id != 0)
                         {

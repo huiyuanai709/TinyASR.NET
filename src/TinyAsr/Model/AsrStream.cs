@@ -148,8 +148,11 @@ public sealed class AsrStream
         _processed += t;
 
         var (encZ, teZ) = _m.EncodeStreaming(e, t, _states, masked);
+        BufPool.Return(e);
         uint frame0Z = (uint)(_chunks * t / 2);
-        return _m.GreedyStream(encZ, teZ, _lang, _dec, frame0Z);
+        var toks = _m.GreedyStream(encZ, teZ, _lang, _dec, frame0Z);
+        BufPool.Return(encZ);
+        return toks;
     }
 
     static ReadOnlySpan<float> CollectionsMarshalAsSpan(List<float> list)
