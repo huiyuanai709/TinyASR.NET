@@ -257,31 +257,128 @@ public sealed class QuantMatrix
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     void DequantPanel(float[] panel, int j0, int width, int ng, int panelStride)
     {
-        for (int j = 0; j < width; j++)
+        int group = Group;
+        // Contiguous dequant per output column, then transpose into K x panelStride panel.
+        float[] cols = ArrayPool<float>.Shared.Rent(K * width);
+        try
         {
-            int src = j0 + j;
-            for (int g = 0; g < ng; g++)
+            for (int j = 0; j < width; j++)
             {
-                float scale = _scales[src * ng + g];
-                int c0 = g * Group;
-                int codeBase = src * K + c0;
-                int gsz = Group;
-                for (int p = 0; p < gsz; p++)
-                    panel[(c0 + p) * panelStride + j] = _codes[codeBase + p] * scale;
+                int src = j0 + j;
+                Span<float> col = cols.AsSpan(j * K, K);
+                int codeRow = src * K;
+                int scaleRow = src * ng;
+                for (int g = 0; g < ng; g++)
+                {
+                    float scale = _scales[scaleRow + g];
+                    int c0 = g * group;
+                    int p = 0;
+                    ref sbyte code0 = ref _codes[codeRow + c0];
+                    if (Avx2.IsSupported && group >= 8)
+                    {
+                        Vector256<float> sv = Vector256.Create(scale);
+                        for (; p <= group - 8; p += 8)
+                        {
+                            Vector128<sbyte> vb = Vector128.LoadUnsafe(ref Unsafe.Add(ref code0, p));
+                            Vector256<float> vf = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(vb));
+                            Avx.Multiply(vf, sv).StoreUnsafe(ref col[c0 + p]);
+                        }
+                    }
+                    for (; p < group; p++)
+                        col[c0 + p] = Unsafe.Add(ref code0, p) * scale;
+                }
+            }
+
+            // Transpose width x K -> panel (K x panelStride, first 'width' columns).
+            int r = 0;
+            if (Avx.IsSupported && width >= 8)
+            {
+                for (; r <= width - 8; r += 8)
+                {
+                    int c = 0;
+                    for (; c <= K - 8; c += 8)
+                        Transpose8x8ToPanel(cols, panel, width, K, panelStride, r, c);
+                    for (; c < K; c++)
+                    {
+                        for (int rr = 0; rr < 8; rr++)
+                            panel[c * panelStride + (r + rr)] = cols[(r + rr) * K + c];
+                    }
+                }
+            }
+            for (; r < width; r++)
+            {
+                ReadOnlySpan<float> col = cols.AsSpan(r * K, K);
+                for (int c = 0; c < K; c++)
+                    panel[c * panelStride + r] = col[c];
+            }
+
+            if (width < panelStride)
+            {
+                for (int j = width; j < panelStride; j++)
+                    for (int p = 0; p < K; p++)
+                        panel[p * panelStride + j] = 0;
             }
         }
-        if (width < panelStride)
+        finally
         {
-            for (int j = width; j < panelStride; j++)
-                for (int p = 0; p < K; p++)
-                    panel[p * panelStride + j] = 0;
+            ArrayPool<float>.Shared.Return(cols);
         }
     }
 
-    public QuantMatrix PermuteColumns(Func<int, int> perm)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static void Transpose8x8ToPanel(float[] cols, float[] panel, int width, int k, int panelStride, int r0, int c0)
+    {
+        Vector256<float> r0v = Vector256.LoadUnsafe(ref cols[r0 * k + c0]);
+        Vector256<float> r1v = Vector256.LoadUnsafe(ref cols[(r0 + 1) * k + c0]);
+        Vector256<float> r2v = Vector256.LoadUnsafe(ref cols[(r0 + 2) * k + c0]);
+        Vector256<float> r3v = Vector256.LoadUnsafe(ref cols[(r0 + 3) * k + c0]);
+        Vector256<float> r4v = Vector256.LoadUnsafe(ref cols[(r0 + 4) * k + c0]);
+        Vector256<float> r5v = Vector256.LoadUnsafe(ref cols[(r0 + 5) * k + c0]);
+        Vector256<float> r6v = Vector256.LoadUnsafe(ref cols[(r0 + 6) * k + c0]);
+        Vector256<float> r7v = Vector256.LoadUnsafe(ref cols[(r0 + 7) * k + c0]);
+
+        Vector256<float> t0 = Avx.UnpackLow(r0v, r1v);
+        Vector256<float> t1 = Avx.UnpackHigh(r0v, r1v);
+        Vector256<float> t2 = Avx.UnpackLow(r2v, r3v);
+        Vector256<float> t3 = Avx.UnpackHigh(r2v, r3v);
+        Vector256<float> t4 = Avx.UnpackLow(r4v, r5v);
+        Vector256<float> t5 = Avx.UnpackHigh(r4v, r5v);
+        Vector256<float> t6 = Avx.UnpackLow(r6v, r7v);
+        Vector256<float> t7 = Avx.UnpackHigh(r6v, r7v);
+
+        Vector256<float> s0 = Avx.Shuffle(t0, t2, 0x44);
+        Vector256<float> s1 = Avx.Shuffle(t0, t2, 0xEE);
+        Vector256<float> s2 = Avx.Shuffle(t1, t3, 0x44);
+        Vector256<float> s3 = Avx.Shuffle(t1, t3, 0xEE);
+        Vector256<float> s4 = Avx.Shuffle(t4, t6, 0x44);
+        Vector256<float> s5 = Avx.Shuffle(t4, t6, 0xEE);
+        Vector256<float> s6 = Avx.Shuffle(t5, t7, 0x44);
+        Vector256<float> s7 = Avx.Shuffle(t5, t7, 0xEE);
+
+        Vector256<float> o0 = Avx.Permute2x128(s0, s4, 0x20);
+        Vector256<float> o1 = Avx.Permute2x128(s1, s5, 0x20);
+        Vector256<float> o2 = Avx.Permute2x128(s2, s6, 0x20);
+        Vector256<float> o3 = Avx.Permute2x128(s3, s7, 0x20);
+        Vector256<float> o4 = Avx.Permute2x128(s0, s4, 0x31);
+        Vector256<float> o5 = Avx.Permute2x128(s1, s5, 0x31);
+        Vector256<float> o6 = Avx.Permute2x128(s2, s6, 0x31);
+        Vector256<float> o7 = Avx.Permute2x128(s3, s7, 0x31);
+
+        ref float d = ref panel[0];
+        o0.StoreUnsafe(ref d, (nuint)((c0 + 0) * panelStride + r0));
+        o1.StoreUnsafe(ref d, (nuint)((c0 + 1) * panelStride + r0));
+        o2.StoreUnsafe(ref d, (nuint)((c0 + 2) * panelStride + r0));
+        o3.StoreUnsafe(ref d, (nuint)((c0 + 3) * panelStride + r0));
+        o4.StoreUnsafe(ref d, (nuint)((c0 + 4) * panelStride + r0));
+        o5.StoreUnsafe(ref d, (nuint)((c0 + 5) * panelStride + r0));
+        o6.StoreUnsafe(ref d, (nuint)((c0 + 6) * panelStride + r0));
+        o7.StoreUnsafe(ref d, (nuint)((c0 + 7) * panelStride + r0));
+    }
+
+public QuantMatrix PermuteColumns(Func<int, int> perm)
     {
         sbyte[] codes = new sbyte[N * K];
         for (int j = 0; j < N; j++)

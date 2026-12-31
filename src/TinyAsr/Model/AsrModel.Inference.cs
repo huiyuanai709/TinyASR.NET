@@ -479,22 +479,23 @@ public sealed partial class AsrModel
             for (int hi = 0; hi < nh; hi++)
             {
                 ReadOnlySpan<float> logit = lg.AsSpan(hi * vn, vn);
-                float m = float.NegativeInfinity;
-                for (int k = 0; k < vn; k++) if (logit[k] > m) m = logit[k];
+                float m = SimdOps.Max(logit);
                 float lse = LogSumExpSpan(logit, m);
+                float baseLp = hyps[hi].LogP;
                 for (int k = 0; k < vn; k++)
                 {
-                    float score = hyps[hi].LogP + logit[k] - lse;
+                    float lp = logit[k] - lse;
+                    float score = baseLp + lp;
                     if (ctx is not null)
                     {
                         uint id0 = ids[k];
                         if (id0 != 0) score += ctx.Delta(hyps[hi].Ctx, id0);
                     }
-                    if (cand.Count < beam || score > cand[^1].score)
+                    if (cand.Count != beam || score > cand[^1].score)
                     {
-                        int pos = cand.FindIndex(c => score > c.score);
-                        if (pos < 0) pos = cand.Count;
-                        cand.Insert(pos, (score, hi, k, logit[k] - lse));
+                        int pos = cand.Count;
+                        while (pos > 0 && score > cand[pos - 1].score) pos--;
+                        cand.Insert(pos, (score, hi, k, lp));
                         if (cand.Count > beam) cand.RemoveAt(cand.Count - 1);
                     }
                 }
@@ -585,8 +586,7 @@ public sealed partial class AsrModel
 
         void LsmInto(ReadOnlySpan<float> v, List<float> dst)
         {
-            float m = float.NegativeInfinity;
-            for (int i = 0; i < v.Length; i++) if (v[i] > m) m = v[i];
+            float m = SimdOps.Max(v);
             float lse = LogSumExpSpan(v, m);
             dst.Clear();
             for (int i = 0; i < v.Length; i++) dst.Add(v[i] - lse);
@@ -632,10 +632,10 @@ public sealed partial class AsrModel
                     for (int idx = 0; idx < lt.Count; idx++)
                     {
                         float biased = lt[idx];
-                        if (top.Count < kk || biased > top[^1].biased)
+                        if (top.Count != kk || biased > top[^1].biased)
                         {
-                            int pos = top.FindIndex(c => biased > c.biased);
-                            if (pos < 0) pos = top.Count;
+                            int pos = top.Count;
+                            while (pos > 0 && biased > top[pos - 1].biased) pos--;
                             top.Insert(pos, (biased, idx));
                             if (top.Count > kk) top.RemoveAt(top.Count - 1);
                         }
@@ -647,10 +647,11 @@ public sealed partial class AsrModel
                         {
                             if (ids[k] == 0 && d == 0) continue;
                             float score = hy.LogP + biased + ld[d];
-                            if (cand.Count < beam || score > cand[^1].score)
+                            if (cand.Count == beam && score <= cand[^1].score) { }
+                            else
                             {
-                                int pos = cand.FindIndex(c => score > c.score);
-                                if (pos < 0) pos = cand.Count;
+                                int pos = cand.Count;
+                                while (pos > 0 && score > cand[pos - 1].score) pos--;
                                 cand.Insert(pos, (score, k, d));
                                 if (cand.Count > beam) cand.RemoveAt(cand.Count - 1);
                             }

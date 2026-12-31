@@ -15,6 +15,8 @@ public sealed class Linear
     readonly float[]? _w;
     readonly QuantMatrix? _q;
     readonly float[]? _bias;
+    float[]? _wPacked;
+    int _wPackNr;
 
     public Linear(float[] weight, int n, int k, float[]? bias)
     {
@@ -63,7 +65,34 @@ public sealed class Linear
             _q.GemmInto(x, m, y, _bias);
             return;
         }
-        Gemm.MultiplyAT(x, _w!, y, m, K, N, _bias);
+        EnsurePacked();
+        if (_wPacked is not null)
+            Gemm.MultiplyATPrepacked(x, _wPacked, _wPackNr, y, m, K, N, _bias);
+        else
+            Gemm.MultiplyAT(x, _w!, y, m, K, N, _bias);
+    }
+
+    void EnsurePacked()
+    {
+        if (_w is null || _wPacked is not null) return;
+        int nr = Avx512F.IsSupported && N >= 16 ? 16 : Avx2.IsSupported && N >= 8 ? 8 : 0;
+        if (nr == 0) return;
+        int nTiles = (N + nr - 1) / nr;
+        float[] packed = new float[nTiles * K * nr];
+        for (int t = 0; t < nTiles; t++)
+        {
+            int j0 = t * nr;
+            int width = Math.Min(nr, N - j0);
+            int off = t * K * nr;
+            for (int j = 0; j < width; j++)
+            {
+                ReadOnlySpan<float> row = _w.AsSpan((j0 + j) * K, K);
+                for (int p = 0; p < K; p++)
+                    packed[off + p * nr + j] = row[p];
+            }
+        }
+        _wPackNr = nr;
+        _wPacked = packed;
     }
 }
 
@@ -93,6 +122,37 @@ public static class Gemm
         }
 
         MultiplyVectorFallback(a, bRows, c, m, k, n);
+    }
+
+    /// <summary>Same as MultiplyAT, but B is already packed into K x nr tiles (zero-padded).</summary>
+    public static void MultiplyATPrepacked(ReadOnlySpan<float> a, float[] packed, int nr, Span<float> c, int m, int k, int n, float[]? bias)
+    {
+        for (int i = 0; i < m; i++)
+        {
+            if (bias is null) c.Slice(i * n, n).Clear();
+            else bias.AsSpan(0, n).CopyTo(c.Slice(i * n, n));
+        }
+        if (m == 0 || k == 0 || n == 0) return;
+        bool use512 = Avx512F.IsSupported && nr == NrAvx512;
+        bool fma = Fma.IsSupported;
+        for (int j0 = 0; j0 < n; j0 += nr)
+        {
+            int width = Math.Min(nr, n - j0);
+            int off = (j0 / nr) * k * nr;
+            if (width == nr && use512)
+                KernelPacked512Off(a, c, packed, off, m, k, n, j0);
+            else if (width == nr && Avx2.IsSupported && nr == NrAvx2)
+                KernelPacked256Off(a, c, packed, off, m, k, n, j0, nr, fma);
+            else if (width >= NrAvx2 && Avx2.IsSupported)
+            {
+                KernelPacked256Off(a, c, packed, off, m, k, n, j0, nr, fma);
+                int rem = width - NrAvx2;
+                if (rem > 0)
+                    KernelPackedScalarOff(a, c, packed, off, m, k, n, j0 + NrAvx2, rem, nr, NrAvx2);
+            }
+            else
+                KernelPackedScalarOff(a, c, packed, off, m, k, n, j0, width, nr, 0);
+        }
     }
 
     static void MultiplyPacked(ReadOnlySpan<float> a, ReadOnlySpan<float> bRows, Span<float> c, int m, int k, int n, int nr, bool use512)
@@ -145,23 +205,26 @@ public static class Gemm
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void KernelPacked256(ReadOnlySpan<float> a, Span<float> c, float[] panel, int m, int k, int n, int j0, int nr, bool fma)
+        => KernelPacked256Off(a, c, panel, 0, m, k, n, j0, nr, fma);
+
+    static void KernelPacked256Off(ReadOnlySpan<float> a, Span<float> c, float[] panel, int panelOff, int m, int k, int n, int j0, int nr, bool fma)
     {
         int i = 0;
         for (; i + Mr <= m; i += Mr)
-            Kernel256_Mx8(a, i, Mr, c, j0, n, k, panel, nr, fma);
+            Kernel256_Mx8(a, i, Mr, c, j0, n, k, panel, panelOff, nr, fma);
         for (; i + 4 <= m; i += 4)
-            Kernel256_Mx8(a, i, 4, c, j0, n, k, panel, nr, fma);
+            Kernel256_Mx8(a, i, 4, c, j0, n, k, panel, panelOff, nr, fma);
         for (; i < m; i++)
-            Kernel256_Mx8(a, i, 1, c, j0, n, k, panel, nr, fma);
+            Kernel256_Mx8(a, i, 1, c, j0, n, k, panel, panelOff, nr, fma);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    static void Kernel256_Mx8(ReadOnlySpan<float> a, int i0, int rows, Span<float> c, int j0, int n, int k, float[] panel, int nr, bool fma)
+    static void Kernel256_Mx8(ReadOnlySpan<float> a, int i0, int rows, Span<float> c, int j0, int n, int k, float[] panel, int panelOff, int nr, bool fma)
     {
         Vector256<float> z0 = Vector256<float>.Zero, z1 = Vector256<float>.Zero, z2 = Vector256<float>.Zero, z3 = Vector256<float>.Zero;
         Vector256<float> z4 = Vector256<float>.Zero, z5 = Vector256<float>.Zero, z6 = Vector256<float>.Zero, z7 = Vector256<float>.Zero;
         ref float aBase = ref MemoryMarshal.GetReference(a);
-        ref float pBase = ref panel[0];
+        ref float pBase = ref panel[panelOff];
         for (int p = 0; p < k; p++)
         {
             Vector256<float> bv = Vector256.LoadUnsafe(ref Unsafe.Add(ref pBase, p * nr));
@@ -186,23 +249,26 @@ public static class Gemm
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     static void KernelPacked512(ReadOnlySpan<float> a, Span<float> c, float[] panel, int m, int k, int n, int j0, bool fma)
+        => KernelPacked512Off(a, c, panel, 0, m, k, n, j0);
+
+    static void KernelPacked512Off(ReadOnlySpan<float> a, Span<float> c, float[] panel, int panelOff, int m, int k, int n, int j0)
     {
         int i = 0;
         for (; i + Mr <= m; i += Mr)
-            Kernel512_Mx16(a, i, Mr, c, j0, n, k, panel);
+            Kernel512_Mx16(a, i, Mr, c, j0, n, k, panel, panelOff);
         for (; i + 4 <= m; i += 4)
-            Kernel512_Mx16(a, i, 4, c, j0, n, k, panel);
+            Kernel512_Mx16(a, i, 4, c, j0, n, k, panel, panelOff);
         for (; i < m; i++)
-            Kernel512_Mx16(a, i, 1, c, j0, n, k, panel);
+            Kernel512_Mx16(a, i, 1, c, j0, n, k, panel, panelOff);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    static void Kernel512_Mx16(ReadOnlySpan<float> a, int i0, int rows, Span<float> c, int j0, int n, int k, float[] panel)
+    static void Kernel512_Mx16(ReadOnlySpan<float> a, int i0, int rows, Span<float> c, int j0, int n, int k, float[] panel, int panelOff)
     {
         Vector512<float> z0 = Vector512<float>.Zero, z1 = Vector512<float>.Zero, z2 = Vector512<float>.Zero, z3 = Vector512<float>.Zero;
         Vector512<float> z4 = Vector512<float>.Zero, z5 = Vector512<float>.Zero, z6 = Vector512<float>.Zero, z7 = Vector512<float>.Zero;
         ref float aBase = ref MemoryMarshal.GetReference(a);
-        ref float pBase = ref panel[0];
+        ref float pBase = ref panel[panelOff];
         const int nr = NrAvx512;
         for (int p = 0; p < k; p++)
         {
@@ -227,6 +293,9 @@ public static class Gemm
     }
 
     static void KernelPackedScalar(ReadOnlySpan<float> a, Span<float> c, float[] panel, int m, int k, int n, int j0, int width, int nr)
+        => KernelPackedScalarOff(a, c, panel, 0, m, k, n, j0, width, nr, 0);
+
+    static void KernelPackedScalarOff(ReadOnlySpan<float> a, Span<float> c, float[] panel, int panelOff, int m, int k, int n, int j0, int width, int nr, int colOffset)
     {
         Span<float> acc = stackalloc float[16];
         for (int i = 0; i < m; i++)
@@ -237,7 +306,7 @@ public static class Gemm
             for (int p = 0; p < k; p++)
             {
                 float av = ai[p];
-                int baseP = p * nr;
+                int baseP = panelOff + p * nr + colOffset;
                 for (int j = 0; j < width; j++)
                     acc[j] += av * panel[baseP + j];
             }

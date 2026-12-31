@@ -248,9 +248,8 @@ sealed class ConvModule
         for (int i = 0; i < t; i++)
         {
             Span<float> gi = g.AsSpan(i * d, d);
-            ReadOnlySpan<float> gate = z.AsSpan(i * 2 * d + d, d);
-            for (int c = 0; c < d; c++)
-                gi[c] = Acts.Sigmoid(gate[c]);
+            z.AsSpan(i * 2 * d + d, d).CopyTo(gi);
+            SimdOps.SigmoidInPlace(gi);
             SimdOps.Multiply(gi, gi, z.AsSpan(i * 2 * d, d));
         }
         pad.AsSpan(0, (lp + t) * d).Clear();
@@ -282,13 +281,11 @@ sealed class ConvModule
 
             Span<float> scv = btmp.AsSpan(0, d); // reuse after chunk conv is folded below
             // Build per-channel scale, multiply by chunk output, then add into yi.
-            for (int c = 0; c < d; c++)
-            {
-                float sc = 1f;
-                if (l is int lj) sc += _scale[(0 * k + lj) * d + c];
-                if (rr is int rj) sc += _scale[(1 * k + rj) * d + c];
-                scaleTmp[c] = sc;
-            }
+            scaleTmp.AsSpan(0, d).Fill(1f);
+            if (l is int lj)
+                SimdOps.AddScaled(scaleTmp.AsSpan(0, d), _scale.AsSpan((0 * k + lj) * d, d), 1f);
+            if (rr is int rj)
+                SimdOps.AddScaled(scaleTmp.AsSpan(0, d), _scale.AsSpan((1 * k + rj) * d, d), 1f);
             SimdOps.Multiply(scv, btmp.AsSpan(0, d), scaleTmp.AsSpan(0, d));
             SimdOps.AddScaled(yi, scv, 1f);
         }

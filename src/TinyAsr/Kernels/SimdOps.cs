@@ -494,4 +494,37 @@ public static class SimdOps
         return s;
     }
 
+    /// <summary>Sum of squares. Accumulation order may differ from a scalar loop.</summary>
+    public static float SumSquares(ReadOnlySpan<float> x)
+    {
+        int n = x.Length;
+        int i = 0;
+        float s = 0;
+        if (Avx512F.IsSupported && n >= 16)
+        {
+            Vector512<float> acc = Vector512<float>.Zero;
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 16; i += 16)
+            {
+                Vector512<float> v = Vector512.LoadUnsafe(ref Unsafe.Add(ref xr, i));
+                acc = Avx512F.FusedMultiplyAdd(v, v, acc);
+            }
+            s = Vector512.Sum(acc);
+        }
+        else if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> acc = Vector256<float>.Zero;
+            bool fma = Fma.IsSupported;
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+            {
+                Vector256<float> v = Vector256.LoadUnsafe(ref Unsafe.Add(ref xr, i));
+                acc = fma ? Fma.MultiplyAdd(v, v, acc) : Avx.Add(acc, Avx.Multiply(v, v));
+            }
+            s = Vector256.Sum(acc);
+        }
+        for (; i < n; i++) s += x[i] * x[i];
+        return s;
+    }
+
 }

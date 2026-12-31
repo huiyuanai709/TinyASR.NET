@@ -167,10 +167,9 @@ sealed class RmsNorm
         for (int i = 0; i < x.Length; i += d)
         {
             Span<float> row = x.Slice(i, d);
-            float s = 0;
-            for (int c = 0; c < d; c++) s += row[c] * row[c];
+            float s = SimdOps.SumSquares(row);
             float mult = _scale / MathF.Sqrt(s * invD + _eps2);
-            for (int c = 0; c < d; c++) row[c] *= mult;
+            SimdOps.ScaleInPlace(row, mult);
         }
     }
 }
@@ -205,12 +204,11 @@ sealed class CausalSeqNorm
         for (int ti = 0; ti < t; ti++)
         {
             Span<float> row = x.Slice(ti * d, d);
-            float s = 0;
-            for (int c = 0; c < d; c++) s += row[c] * row[c];
+            float s = SimdOps.SumSquares(row);
             run += s * invD;
             float len = _ballastFrames + (ti + 1);
             float mult = _scale * MathF.Sqrt(len / MathF.Max(run, 1e-12f)) + _offset;
-            for (int c = 0; c < d; c++) row[c] *= mult;
+            SimdOps.ScaleInPlace(row, mult);
         }
     }
 }
