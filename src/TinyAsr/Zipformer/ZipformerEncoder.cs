@@ -408,11 +408,11 @@ sealed class Stack
         float[] y = new float[dt * d];
         for (int i = 0; i < dt; i++)
         {
+            Span<float> yi = y.AsSpan(i * d, d);
             for (int u = 0; u < ds; u++)
             {
                 int src = Math.Min(i * ds + u, t - 1);
-                for (int c = 0; c < d; c++)
-                    y[i * d + c] += w[u] * x[src * d + c];
+                SimdOps.AddScaled(yi, x.AsSpan(src * d, d), w[u]);
             }
         }
         return (y, dt);

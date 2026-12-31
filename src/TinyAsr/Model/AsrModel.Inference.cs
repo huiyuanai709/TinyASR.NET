@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using TinyAsr.Audio;
 using TinyAsr.Context;
 using TinyAsr.Kernels;
@@ -128,7 +131,7 @@ public sealed partial class AsrModel
 
     (float[] enc, int te) Encode(float[] x, int t, List<LayerState[]>? states = null, ReadOnlySpan<bool> masked = default)
     {
-        var outs = new List<float[]>();
+        var outs = new float[_stacks.Count][];
         float[] cur = x;
         int cd = _stacks[0].Dim;
         int left = states is null ? 0 : _left;
@@ -143,8 +146,17 @@ public sealed partial class AsrModel
                 cur = y;
                 cd = st.Dim;
             }
+            else
+            {
+                // Same width: Forward mutates cur in place, so earlier snapshots that alias it must be copied first.
+                for (int p = 0; p < s; p++)
+                {
+                    if (ReferenceEquals(outs[p], cur))
+                        outs[p] = (float[])cur.Clone();
+                }
+            }
             st.Forward(cur, t, left, masked.IsEmpty ? ReadOnlySpan<bool>.Empty : masked, _posDim, states == null ? null : states[s]);
-            outs.Add((float[])cur.Clone());
+            outs[s] = cur;
         }
         int last = _stacks.Count - 1;
         var pieces = new List<(int s, int a, int b)> { (last, 0, _stacks[last].Dim) };
@@ -158,7 +170,7 @@ public sealed partial class AsrModel
                 od = d;
             }
         }
-        float[] full = new float[t * od];
+        float[] full = BufPool.Rent(t * od);
         for (int i = 0; i < t; i++)
         {
             int o = 0;
@@ -169,20 +181,23 @@ public sealed partial class AsrModel
                 o += b - a;
             }
         }
-        return Downsample(full, t, od, _outDown);
+        var down = Downsample(full.AsSpan(0, t * od), t, od, _outDown);
+        BufPool.Return(full);
+        return down;
     }
 
-    static (float[] y, int dt) Downsample(float[] x, int t, int d, float[] w)
+    static (float[] y, int dt) Downsample(ReadOnlySpan<float> x, int t, int d, float[] w)
     {
         int ds = w.Length;
         int dt = (t + ds - 1) / ds;
         float[] y = new float[dt * d];
         for (int i = 0; i < dt; i++)
         {
+            Span<float> yi = y.AsSpan(i * d, d);
             for (int u = 0; u < ds; u++)
             {
                 int src = Math.Min(i * ds + u, t - 1);
-                for (int c = 0; c < d; c++) y[i * d + c] += w[u] * x[src * d + c];
+                SimdOps.AddScaled(yi, x.Slice(src * d, d), w[u]);
             }
         }
         return (y, dt);
@@ -207,7 +222,7 @@ public sealed partial class AsrModel
         {
             for (int s = 0; s < 3; s++)
             {
-                for (int c = 0; c < jd; c++) h[c] = MathF.Tanh(ep[i * jd + c] + dec.Out[c]);
+                JointTanh(h.AsSpan(0, jd), ep.AsSpan(i * jd, jd), dec.Out);
                 output.ApplyInto(h.AsSpan(0, jd), 1, logit.AsSpan(0, output.N));
                 int best = 0;
                 float m = float.NegativeInfinity;
@@ -237,7 +252,7 @@ public sealed partial class AsrModel
         int i = dec.Skip;
         while (i < t)
         {
-            for (int c = 0; c < jd; c++) h[c] = MathF.Tanh(ep[i * jd + c] + dec.Out[c]);
+            JointTanh(h.AsSpan(0, jd), ep.AsSpan(i * jd, jd), dec.Out);
             output.ApplyInto(h.AsSpan(0, jd), 1, logit.AsSpan(0, output.N));
             _dur.ApplyInto(h.AsSpan(0, jd), 1, dl.AsSpan(0, _dur.N));
             int best = 0;
@@ -405,6 +420,27 @@ public sealed partial class AsrModel
         return m + MathF.Log(s);
     }
 
+
+    static void JointTanh(Span<float> h, ReadOnlySpan<float> ep, ReadOnlySpan<float> dec)
+    {
+        int n = h.Length;
+        int c = 0;
+        if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated && n >= 8)
+        {
+            ref float hr = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(h);
+            ref float er = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(ep);
+            ref float dr = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dec);
+            for (; c <= n - 8; c += 8)
+            {
+                var sum = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.CompilerServices.Unsafe.Add(ref er, c))
+                    + System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref System.Runtime.CompilerServices.Unsafe.Add(ref dr, c));
+                sum.StoreUnsafe(ref System.Runtime.CompilerServices.Unsafe.Add(ref hr, c));
+            }
+        }
+        for (; c < n; c++) h[c] = ep[c] + dec[c];
+        for (c = 0; c < n; c++) h[c] = MathF.Tanh(h[c]);
+    }
+
     float[] JointRows(float[] ep, int i, List<Hyp> hyps)
     {
         int jd = _joinerEnc.N;
@@ -412,8 +448,7 @@ public sealed partial class AsrModel
         for (int hi = 0; hi < hyps.Count; hi++)
         {
             float[] o = hyps[hi].Dec.Out;
-            for (int c = 0; c < jd; c++)
-                h[hi * jd + c] = MathF.Tanh(ep[i * jd + c] + o[c]);
+            JointTanh(h.AsSpan(hi * jd, jd), ep.AsSpan(i * jd, jd), o);
         }
         return h;
     }

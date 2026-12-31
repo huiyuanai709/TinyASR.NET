@@ -20,7 +20,7 @@ sealed class Lstm
         int H = Hidden;
         float[] gates = Ih.ApplyPooled(x.AsSpan(0, Ih.K), 1);
         float[] hh = Hh.ApplyPooled(h.AsSpan(0, Hh.K), 1);
-        for (int i = 0; i < 4 * H; i++) gates[i] += hh[i];
+        SimdOps.AddScaled(gates.AsSpan(0, 4 * H), hh.AsSpan(0, 4 * H), 1f);
         for (int i = 0; i < H; i++)
         {
             float iG = Acts.Sigmoid(gates[i]);

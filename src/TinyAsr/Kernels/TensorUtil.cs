@@ -144,7 +144,7 @@ public sealed class BiasNorm
                 sum += diff * diff;
             }
             float inv = _scale / MathF.Sqrt((float)(sum / dim));
-            for (int c = 0; c < dim; c++) row[c] *= inv;
+            SimdOps.ScaleInPlace(row, inv);
         }
     }
 }

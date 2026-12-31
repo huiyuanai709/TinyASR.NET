@@ -666,6 +666,8 @@ sealed class ZapStack
 {
     const int NumFreqs = 64;
     readonly int _ds, _dim;
+    int _basisT = -1;
+    float[]? _basis;
     readonly Linear _proj, _projT;
     readonly float _inputScale;
     readonly float[] _residualScales;
@@ -694,7 +696,12 @@ sealed class ZapStack
             src[i] *= _inputScale;
         }
 
-        float[] basis = AngularFreqBasis(t);
+        if (_basis is null || _basisT != t)
+        {
+            _basis = AngularFreqBasis(t);
+            _basisT = t;
+        }
+        float[] basis = _basis;
         for (int l = 0; l < _layers.Count; l++)
         {
             _layers[l].Forward(src.AsSpan(0, t * dim), t, dim, basis, chunkS, leftChunks);
