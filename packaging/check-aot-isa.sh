@@ -9,8 +9,8 @@
 # avx512: managed code uses zmm.
 #
 # Disassembly uses objdump -d -j <section>. Linux: __managedcode. Windows PE: .managed.
-# macOS Mach-O keeps the managed code in __text, next to the runtime, so the
-# check falls back to the whole binary and compares zmm counts loosely.
+# When no managed-code section is found (Windows PE keeps it in .text), the
+# check falls back to the whole binary and looks for floating-point zmm ops.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -105,15 +105,19 @@ fma="$(printf '%s\n' "$listing" | count vfmadd)"
 echo "isa-check ${isa}: scope=${scope} tool=${tool} ymm=${ymm} zmm=${zmm} vfmadd=${fma} binary=${binary}"
 
 if [ "$scope" = "whole-binary" ]; then
-  # Runtime AVX-512 code adds a few hundred zmm lines; managed AVX-512 adds many more.
+  # No separate managed-code section (Windows PE keeps it in .text). The runtime's
+  # own AVX-512 code is integer-only, so floating-point zmm instructions
+  # (vaddps, vmulps, vfmadd*ps, ... on zmm) only come from AVX-512 managed code.
+  zmmfp="$(printf '%s\n' "$listing" | grep -i zmm | grep -cE 'p[sd][[:space:]]' || true)"
+  echo "isa-check ${isa}: whole-binary float zmm=${zmmfp}"
   case "$isa" in
     avx2)
-      if [ "$ymm" -lt 100 ] || [ "$zmm" -gt 600 ]; then
-        echo "avx2 check failed (whole binary): expected ymm and few zmm" >&2; exit 1
+      if [ "$ymm" -lt 100 ] || [ "$zmmfp" -ne 0 ]; then
+        echo "avx2 check failed (whole binary): expected ymm and no float zmm" >&2; exit 1
       fi ;;
     avx512)
-      if [ "$zmm" -lt 700 ]; then
-        echo "avx512 check failed (whole binary): not enough zmm" >&2; exit 1
+      if [ "$zmmfp" -lt 50 ]; then
+        echo "avx512 check failed (whole binary): no float zmm instructions" >&2; exit 1
       fi ;;
   esac
 else

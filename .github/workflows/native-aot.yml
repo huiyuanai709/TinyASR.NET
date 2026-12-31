@@ -162,6 +162,12 @@ jobs:
           set -euo pipefail
           src="artifacts/$SKU"
           find "$src" -type f \( -name '*.pdb' -o -name '*.dbg' -o -name '*.dwarf' \) -print -delete
+          # macOS Native AOT writes a .dSYM bundle next to the binary.
+          find "$src" -type d -name '*.dSYM' -prune -print -exec rm -rf {} +
+          if find "$src" \( -name '*.pdb' -o -name '*.dbg' -o -name '*.dSYM' \) | grep -q .; then
+            echo "debug symbols remain in $src" >&2
+            exit 1
+          fi
           stage="artifacts/stage/tinyasr-$SKU"
           mkdir -p "$stage" dist
           cp -R "$src"/. "$stage"/
