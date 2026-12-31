@@ -79,6 +79,29 @@ dotnet run --project src/TinyAsr.Cli -c Release -- models/en-es-it-pt.tzf.gz aud
 dotnet run --project src/TinyAsr.Cli -c Release -- --session models/en-es-it-pt.tzf.gz models/silero_vad.onnx.gz audio.wav en
 ```
 
+## Native AOT packages
+
+The [Native AOT packages](.github/workflows/native-aot.yml) workflow builds self-contained `TinyAsr.Cli` binaries. Run it from the Actions tab (**Run workflow**), or push a `v*` tag to also attach the zips and `SHA256SUMS.txt` to a GitHub Release.
+
+| Package | Platform | CPU requirement |
+| --- | --- | --- |
+| `tinyasr-linux-x64-avx2` | Linux x64 | AVX2 |
+| `tinyasr-linux-x64-avx512` | Linux x64 | AVX-512 |
+| `tinyasr-win-x64-avx2` | Windows x64 | AVX2 |
+| `tinyasr-win-x64-avx512` | Windows x64 | AVX-512 |
+| `tinyasr-osx-arm64` | macOS, Apple Silicon | Apple Silicon |
+| `tinyasr-osx-x64-avx2` | macOS, Intel | AVX2 |
+
+Native AOT decides at compile time whether AVX2 or AVX-512 is available, so the x64 builds are separate binaries. Use the AVX-512 package only on a CPU that supports AVX-512; otherwise use AVX2. Models are not included (see [Models](#models)).
+
+```bash
+unzip tinyasr-linux-x64-avx2.zip
+cd tinyasr-linux-x64-avx2
+./TinyAsr.Cli models/zh.tzf.gz audio.wav zh-Hans --beam 4
+```
+
+On Windows run `TinyAsr.Cli.exe`. On macOS, if Gatekeeper blocks the downloaded binary, clear the quarantine flag with `xattr -d com.apple.quarantine TinyAsr.Cli`.
+
 ## Verification
 
 Against the upstream Rust `tinyasr` on the same clips (Asia/Shanghai box):

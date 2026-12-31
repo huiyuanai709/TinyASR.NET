@@ -1,0 +1,227 @@
+name: Native AOT packages
+
+# Builds the TinyAsr.Cli Native AOT binary for each package.
+# Native AOT folds Avx2.IsSupported / Avx512F.IsSupported into constants, so the
+# AVX2 and AVX-512 x64 builds are separate binaries.
+#
+# Runs on demand and on v* tags. A GitHub Release is created only for v* tags.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-aot-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: ${{ matrix.sku }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            isa: avx2
+            sku: linux-x64-avx2
+          - os: ubuntu-latest
+            rid: linux-x64
+            isa: avx512
+            sku: linux-x64-avx512
+          # windows-latest has the VS C++ toolset Native AOT links with.
+          - os: windows-latest
+            rid: win-x64
+            isa: avx2
+            sku: win-x64-avx2
+          - os: windows-latest
+            rid: win-x64
+            isa: avx512
+            sku: win-x64-avx512
+          # macos-latest is Apple Silicon. ARM64 gets no AVX setting.
+          - os: macos-latest
+            rid: osx-arm64
+            isa: none
+            sku: osx-arm64
+          # Intel Macs. Most Intel Mac CPUs have AVX2 but not AVX-512.
+          - os: macos-26-intel
+            rid: osx-x64
+            isa: avx2
+            sku: osx-x64-avx2
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Install Native AOT build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Check runner architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "uname -m: ${arch}"
+          case "${{ matrix.rid }}:${arch}" in
+            osx-arm64:arm64|osx-arm64:aarch64|osx-x64:x86_64) ;;
+            *) echo "runner architecture ${arch} does not match ${{ matrix.rid }}" >&2; exit 1 ;;
+          esac
+
+      - name: Native AOT publish
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+          ISA: ${{ matrix.isa }}
+          SKU: ${{ matrix.sku }}
+        run: |
+          set -euo pipefail
+          args=(
+            dotnet publish src/TinyAsr.Cli/TinyAsr.Cli.csproj
+            --configuration Release
+            --runtime "$RID"
+            --self-contained true
+            -p:PublishAot=true
+            -p:DebugType=none
+            -p:DebugSymbols=false
+            -p:NativeDebugSymbols=false
+            --output "artifacts/$SKU"
+          )
+          # IlcInstructionSet is a single token here, so MSBuild does not split it.
+          # avx512 also raises the Vector<T> width; explicit Vector512 kernels do not need it.
+          case "$ISA" in
+            avx2) args+=(-p:IlcInstructionSet=avx2) ;;
+            avx512) args+=(-p:IlcInstructionSet=avx512 -p:IlcMaxVectorTBitWidth=512) ;;
+            none) ;;
+            *) echo "unknown isa ${ISA}" >&2; exit 1 ;;
+          esac
+          "${args[@]}"
+          ls -la "artifacts/$SKU"
+
+      - name: Sign the macOS binary
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="artifacts/${{ matrix.sku }}/TinyAsr.Cli"
+          chmod +x "$bin"
+          if ! codesign --verify "$bin" >/dev/null 2>&1; then
+            codesign --force --sign - "$bin"
+          fi
+          codesign --verify --verbose "$bin"
+          file "$bin"
+
+      - name: Check the instruction set
+        if: matrix.isa != 'none'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.rid }}" = "win-x64" ]; then
+            bin="artifacts/${{ matrix.sku }}/TinyAsr.Cli.exe"
+          else
+            bin="artifacts/${{ matrix.sku }}/TinyAsr.Cli"
+          fi
+          bash packaging/check-aot-isa.sh "$bin" "${{ matrix.isa }}"
+
+      - name: Smoke the published binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.rid }}" = "win-x64" ]; then
+            bin="artifacts/${{ matrix.sku }}/TinyAsr.Cli.exe"
+          else
+            bin="artifacts/${{ matrix.sku }}/TinyAsr.Cli"
+            chmod +x "$bin"
+          fi
+          file "$bin" || true
+          # No arguments prints usage and exits 1. That proves the binary starts.
+          set +e
+          out="$("$bin" 2>&1)"
+          code=$?
+          set -e
+          echo "$out"
+          if [ "$code" -ne 1 ] || ! printf '%s\n' "$out" | grep -q 'TinyAsr.Cli <model.tzf'; then
+            echo "unexpected smoke result (exit ${code})" >&2
+            exit 1
+          fi
+
+      - name: Package zip
+        shell: bash
+        env:
+          SKU: ${{ matrix.sku }}
+        run: |
+          set -euo pipefail
+          src="artifacts/$SKU"
+          find "$src" -type f \( -name '*.pdb' -o -name '*.dbg' -o -name '*.dwarf' \) -print -delete
+          stage="artifacts/stage/tinyasr-$SKU"
+          mkdir -p "$stage" dist
+          cp -R "$src"/. "$stage"/
+          cp LICENSE README.md THIRD-PARTY-NOTICES.md "$stage"/
+          if command -v zip >/dev/null 2>&1; then
+            (cd artifacts/stage && zip -r "../../dist/tinyasr-$SKU.zip" "tinyasr-$SKU")
+          else
+            pwsh -NoLogo -NoProfile -Command "Compress-Archive -Path 'artifacts/stage/tinyasr-$SKU' -DestinationPath 'dist/tinyasr-$SKU.zip' -Force"
+          fi
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tinyasr-${{ matrix.sku }}
+          path: dist/tinyasr-${{ matrix.sku }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: GitHub Release
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tinyasr-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          files=(
+            tinyasr-linux-x64-avx2.zip
+            tinyasr-linux-x64-avx512.zip
+            tinyasr-win-x64-avx2.zip
+            tinyasr-win-x64-avx512.zip
+            tinyasr-osx-arm64.zip
+            tinyasr-osx-x64-avx2.zip
+          )
+          for f in "${files[@]}"; do test -f "$f"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          assets=(dist/tinyasr-*.zip dist/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --verify-tag --title "$TAG" --generate-notes
+          fi
