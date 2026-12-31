@@ -1,3 +1,4 @@
+using TinyAsr.Kernels;
 namespace TinyAsr.Audio;
 
 /// <summary>Kaldi log-mel filterbank matching tinyasr / sherpa-onnx Zipformer defaults.</summary>
@@ -65,7 +66,7 @@ public sealed class Fbank
 
     public float[] FramesAt(ReadOnlySpan<float> x, int off, int lo, int hi)
     {
-        float[] output = new float[(hi - lo) * Bins];
+        float[] output = BufPool.Rent((hi - lo) * Bins);
         for (int i = lo; i < hi; i++)
             Frame(x, off, i, output.AsSpan((i - lo) * Bins, Bins));
         return output;
@@ -73,7 +74,7 @@ public sealed class Fbank
 
     public float[] Frames(ReadOnlySpan<float> x, int lo, int hi)
     {
-        float[] outBuf = new float[(hi - lo) * Bins];
+        float[] outBuf = BufPool.Rent((hi - lo) * Bins);
         for (int i = lo; i < hi; i++)
         {
             Frame(x, 0, i, outBuf.AsSpan((i - lo) * Bins, Bins));

@@ -1,3 +1,4 @@
+using TinyAsr.Kernels;
 using TinyAsr.Audio;
 using TinyAsr.Zipformer;
 
@@ -52,7 +53,9 @@ public sealed class AsrStream
         if (ready > _nFeat)
         {
             float[] f = _fb.FramesAt(CollectionsMarshalAsSpan(_audio), _audio0, _nFeat, ready);
-            for (int i = 0; i < f.Length; i++) _feats.Add(f[i]);
+            int nNew = (ready - _nFeat) * Fbank.Bins;
+            for (int i = 0; i < nNew; i++) _feats.Add(f[i]);
+            BufPool.Return(f);
             _nFeat = ready;
         }
 
@@ -131,6 +134,8 @@ public sealed class AsrStream
         float[] y = _m.Embed.ConvNeXtStream(_embedCache, x, tc, out float[] nextCache);
         _embedCache = nextCache;
         float[] e = _m.Embed.Finish(y, t);
+        BufPool.Return(x);
+        BufPool.Return(y);
         float[] lv = _m.LangVecAt(_lang);
         for (int i = 0; i < t; i++)
             for (int c = 0; c < lv.Length; c++)

@@ -45,6 +45,7 @@ public sealed partial class AsrModel
         if (nFeat < 8) return [];
         float[] feats = _fbank.Frames(audio, 0, nFeat);
         var (enc, te) = EncodeFull(feats, nFeat, lang);
+        BufPool.Return(feats);
         return Search(enc, te, lang, beam, ctx);
     }
 
@@ -58,6 +59,7 @@ public sealed partial class AsrModel
         if (nFeat <= 0) return ([], null);
         float[] feats = _fbank.Frames(audio, 0, nFeat);
         var (enc, te) = EncodeFull(feats, nFeat, lang);
+        BufPool.Return(feats);
         return HeadOn(enc, te, lang);
     }
 
@@ -195,60 +197,66 @@ public sealed partial class AsrModel
     List<AsrToken> Greedy(float[] enc, int t, int lang, DecodingState dec, uint frame0)
     {
         if (_dur is not null) return GreedyTdt(enc, t, lang, dec, frame0);
-        float[] ep = _joinerEnc.Apply(enc, t);
+        float[] ep = _joinerEnc.ApplyPooled(enc, t);
         int jd = _joinerEnc.N;
         (Linear output, uint[] ids) = _joinerOut[lang];
         var toks = new List<AsrToken>();
-        float[] h = new float[jd];
+        float[] h = BufPool.Rent(jd);
+        float[] logit = BufPool.Rent(output.N);
         for (int i = 0; i < t; i++)
         {
             for (int s = 0; s < 3; s++)
             {
                 for (int c = 0; c < jd; c++) h[c] = MathF.Tanh(ep[i * jd + c] + dec.Out[c]);
-                float[] logit = output.Apply(h, 1);
+                output.ApplyInto(h.AsSpan(0, jd), 1, logit.AsSpan(0, output.N));
                 int best = 0;
                 float m = float.NegativeInfinity;
-                for (int k = 0; k < logit.Length; k++)
+                for (int k = 0; k < output.N; k++)
                     if (logit[k] > m) { m = logit[k]; best = k; }
                 uint id = ids[best];
                 if (id == 0) break;
-                toks.Add(new AsrToken { Id = id, Frame = frame0 + (uint)i, LogP = m - LogSumExp(logit, m) });
+                toks.Add(new AsrToken { Id = id, Frame = frame0 + (uint)i, LogP = m - LogSumExp(logit.AsSpan(0, output.N), m) });
                 Advance(dec, id);
             }
         }
+        BufPool.Return(ep);
+        BufPool.Return(h);
+        BufPool.Return(logit);
         return toks;
     }
 
     List<AsrToken> GreedyTdt(float[] enc, int t, int lang, DecodingState dec, uint frame0)
     {
-        float[] ep = _joinerEnc.Apply(enc, t);
+        float[] ep = _joinerEnc.ApplyPooled(enc, t);
         int jd = _joinerEnc.N;
         (Linear output, uint[] ids) = _joinerOut[lang];
         var toks = new List<AsrToken>();
-        float[] h = new float[jd];
+        float[] h = BufPool.Rent(jd);
+        float[] logit = BufPool.Rent(output.N);
+        float[] dl = BufPool.Rent(_dur!.N);
         int i = dec.Skip;
         while (i < t)
         {
             for (int c = 0; c < jd; c++) h[c] = MathF.Tanh(ep[i * jd + c] + dec.Out[c]);
-            float[] logit = output.Apply(h, 1);
-            float[] dl = _dur!.Apply(h, 1);
+            output.ApplyInto(h.AsSpan(0, jd), 1, logit.AsSpan(0, output.N));
+            _dur.ApplyInto(h.AsSpan(0, jd), 1, dl.AsSpan(0, _dur.N));
             int best = 0;
             float m = float.NegativeInfinity;
-            for (int k = 0; k < logit.Length; k++)
+            for (int k = 0; k < output.N; k++)
                 if (logit[k] > m) { m = logit[k]; best = k; }
             uint id = ids[best];
             int d;
             if (id == 0)
             {
                 d = 1;
-                for (int k = 1; k < dl.Length; k++) if (dl[k] > dl[d]) d = k;
+                for (int k = 1; k < _dur.N; k++) if (dl[k] > dl[d]) d = k;
                 dec.Run = 0;
             }
             else
             {
                 d = 0;
-                for (int k = 0; k < dl.Length; k++) if (dl[k] > dl[d]) d = k;
-                toks.Add(new AsrToken { Id = id, Frame = frame0 + (uint)i, LogP = m - LogSumExp(logit, m) });
+                for (int k = 0; k < _dur.N; k++) if (dl[k] > dl[d]) d = k;
+                toks.Add(new AsrToken { Id = id, Frame = frame0 + (uint)i, LogP = m - LogSumExp(logit.AsSpan(0, output.N), m) });
                 Advance(dec, id);
                 dec.Run = d == 0 ? dec.Run + 1 : 0;
                 if (dec.Run >= 5) { d = 1; dec.Run = 0; }
@@ -256,19 +264,28 @@ public sealed partial class AsrModel
             i += d;
         }
         dec.Skip = i - t;
+        BufPool.Return(ep);
+        BufPool.Return(h);
+        BufPool.Return(logit);
+        BufPool.Return(dl);
         return toks;
     }
 
     void Advance(DecodingState dec, uint id)
     {
         dec.Ctx.Add(id);
-        if (_lstm is not null) _lstm.Step(EmbRow(id), dec.H, dec.C);
+        if (_lstm is not null)
+        {
+            float[] emb = EmbRow(id);
+            _lstm.Step(emb, dec.H, dec.C);
+            BufPool.Return(emb);
+        }
         dec.Out = DecoderOut(dec.Ctx, dec.H, dec.Lang);
     }
 
     float[] EmbRow(uint id)
     {
-        float[] r = new float[_decDim];
+        float[] r = BufPool.Rent(_decDim);
         Array.Copy(_decEmb, (int)id * _decDim, r, 0, _decDim);
         return r;
     }
@@ -280,11 +297,11 @@ public sealed partial class AsrModel
         {
             int k2 = c2.K2;
             int k1 = c + 1 - k2;
-            float[] rows = new float[c * d];
+            float[] rows = BufPool.Rent(c * d);
             for (int idx = 0; idx < c; idx++)
                 Array.Copy(_decEmb, (int)ctx[ctx.Count - c + idx] * d, rows, idx * d, d);
 
-            float[] h1 = new float[k2 * d];
+            float[] h1 = BufPool.Rent(k2 * d);
             for (int t = 0; t < k2; t++)
             {
                 for (int o = 0; o < d; o++)
@@ -298,7 +315,7 @@ public sealed partial class AsrModel
                 }
             }
 
-            float[] dw = new float[d];
+            float[] dw = BufPool.Rent(d);
             for (int o = 0; o < d; o++)
             {
                 float a = c2.DwB[o];
@@ -307,26 +324,32 @@ public sealed partial class AsrModel
                 dw[o] = a;
             }
 
-            float[] y = new float[d];
+            float[] y = BufPool.Rent(d);
             Array.Copy(h1, (k2 - 1) * d, y, 0, d);
-            float[] vg = c2.LinIn.Apply(dw, 1);
+            float[] vg = c2.LinIn.ApplyPooled(dw.AsSpan(0, d), 1);
             int half = d / 2;
-            float[] mid = new float[half];
+            float[] mid = BufPool.Rent(half);
             for (int j = 0; j < half; j++)
             {
                 float g = vg[half + j];
                 mid[j] = vg[j] * (g * Acts.Sigmoid(g));
             }
-            float[] res = c2.LinOut.Apply(mid, 1);
+            float[] res = c2.LinOut.ApplyPooled(mid.AsSpan(0, half), 1);
             for (int o = 0; o < d; o++)
                 y[o] += c2.Gate * res[o];
+            BufPool.Return(rows);
+            BufPool.Return(h1);
+            BufPool.Return(dw);
+            BufPool.Return(vg);
+            BufPool.Return(mid);
+            BufPool.Return(res);
             return y;
         }
 
-        float[] rowsPlain = new float[c * d];
+        float[] rowsPlain = BufPool.Rent(c * d);
         for (int idx = 0; idx < c; idx++)
             Array.Copy(_decEmb, (int)ctx[ctx.Count - c + idx] * d, rowsPlain, idx * d, d);
-        float[] yPlain = new float[d];
+        float[] yPlain = BufPool.Rent(d);
         for (int o = 0; o < d; o++)
         {
             int g = o / 4;
@@ -336,29 +359,39 @@ public sealed partial class AsrModel
                     a += _decConv[(o * 4 + ii) * c + k] * rowsPlain[k * d + g * 4 + ii];
             yPlain[o] = MathF.Max(a, 0);
         }
+        BufPool.Return(rowsPlain);
         return yPlain;
     }
 
     float[] DecoderOut(List<uint> ctx, float[] h, int lang)
     {
         float[] y = DecoderY(ctx);
+        int d = _decDim;
         if (_lstm is not null)
         {
-            float[] p = _lstm.Proj.Apply(h, 1);
-            for (int i = 0; i < y.Length; i++) y[i] += _lstm.Gate * p[i];
+            float[] p = _lstm.Proj.ApplyPooled(h, 1);
+            for (int i = 0; i < d; i++) y[i] += _lstm.Gate * p[i];
+            BufPool.Return(p);
         }
-        if (lang < _langDec.Count) TensorUtil.Add(y, _langDec[lang]);
-        return _joinerDec.Apply(y, 1);
+        if (lang < _langDec.Count) TensorUtil.Add(y.AsSpan(0, d), _langDec[lang]);
+        float[] outv = _joinerDec.Apply(y.AsSpan(0, d), 1);
+        BufPool.Return(y);
+        return outv;
     }
 
     internal void LstmStepBlank(float[] h, float[] c)
     {
-        if (_lstm is not null) _lstm.Step(EmbRow(0), h, c);
+        if (_lstm is not null)
+        {
+            float[] emb = EmbRow(0);
+            _lstm.Step(emb, h, c);
+            BufPool.Return(emb);
+        }
     }
 
     internal float[] InitDecoderOut(List<uint> ctx, float[] h, int lang) => DecoderOut(ctx, h, lang);
 
-    static float LogSumExp(float[] logit, float m)
+    static float LogSumExp(ReadOnlySpan<float> logit, float m)
     {
         float s = 0;
         for (int i = 0; i < logit.Length; i++) s += MathF.Exp(logit[i] - m);
@@ -375,7 +408,7 @@ public sealed partial class AsrModel
     float[] JointRows(float[] ep, int i, List<Hyp> hyps)
     {
         int jd = _joinerEnc.N;
-        float[] h = new float[hyps.Count * jd];
+        float[] h = BufPool.Rent(hyps.Count * jd);
         for (int hi = 0; hi < hyps.Count; hi++)
         {
             float[] o = hyps[hi].Dec.Out;
@@ -387,7 +420,7 @@ public sealed partial class AsrModel
 
     void BeamRnnt(float[] enc, int t, int lang, List<Hyp> hyps, uint frame0, int beam, ContextGraph? ctx)
     {
-        float[] ep = _joinerEnc.Apply(enc, t);
+        float[] ep = _joinerEnc.ApplyPooled(enc, t);
         (Linear output, uint[] ids) = _joinerOut[lang];
         var cand = new List<(float score, int hi, int k, float lp)>(beam + 1);
         for (int i = 0; i < t; i++)
@@ -395,8 +428,9 @@ public sealed partial class AsrModel
             cand.Clear();
             int nh = hyps.Count;
             float[] hrows = JointRows(ep, i, hyps);
-            float[] lg = output.Apply(hrows, nh);
-            int vn = lg.Length / nh;
+            float[] lg = output.ApplyPooled(hrows.AsSpan(0, nh * _joinerEnc.N), nh);
+            int vn = output.N;
+            // returned after the candidate loop below
             for (int hi = 0; hi < nh; hi++)
             {
                 ReadOnlySpan<float> logit = lg.AsSpan(hi * vn, vn);
@@ -453,13 +487,16 @@ public sealed partial class AsrModel
             }
             hyps.Clear();
             hyps.AddRange(next);
+            BufPool.Return(hrows);
+            BufPool.Return(lg);
         }
+        BufPool.Return(ep);
     }
 
     List<AsrToken> BeamTdt(float[] enc, int t, int lang, int beam, ContextGraph? ctx)
     {
         if (t == 0) return [];
-        float[] ep = _joinerEnc.Apply(enc, t);
+        float[] ep = _joinerEnc.ApplyPooled(enc, t);
         (Linear output, uint[] ids) = _joinerOut[lang];
         var buckets = new List<Hyp>[t];
         for (int i = 0; i < t; i++) buckets[i] = new List<Hyp>();
@@ -518,9 +555,9 @@ public sealed partial class AsrModel
                 var stay = new List<Hyp>();
                 int nh = cur.Count;
                 float[] hrows = JointRows(ep, i, cur);
-                float[] lgall = output.Apply(hrows, nh);
-                float[] ldall = _dur!.Apply(hrows, nh);
-                int vn = lgall.Length / nh, dn = ldall.Length / nh;
+                float[] lgall = output.ApplyPooled(hrows.AsSpan(0, nh * _joinerEnc.N), nh);
+                float[] ldall = _dur!.ApplyPooled(hrows.AsSpan(0, nh * _joinerEnc.N), nh);
+                int vn = output.N, dn = _dur.N;
                 for (int hi = 0; hi < nh; hi++)
                 {
                     Hyp hy = cur[hi];
@@ -576,6 +613,9 @@ public sealed partial class AsrModel
                         else Push(buckets[i + d], nhy);
                     }
                 }
+                BufPool.Return(hrows);
+                BufPool.Return(lgall);
+                BufPool.Return(ldall);
                 cur = stay;
             }
             foreach (Hyp hy in cur)
@@ -593,6 +633,7 @@ public sealed partial class AsrModel
         {
             foreach (Hyp h in done) h.LogP += ctx.Finalize(h.Ctx);
         }
+        BufPool.Return(ep);
         return Hyp.Best(done);
     }
 }

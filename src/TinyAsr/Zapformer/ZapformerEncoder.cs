@@ -267,8 +267,10 @@ sealed class ZapEmbed
     {
         var (x0, t0, f0) = Conv3Swash(feats, t, 80, _c0, cin: 1, st: 1, sf: 1, pf: 1, pad: 0);
         var (x1, t1, f1) = Conv3Swash(x0, t0, f0, _c1, cin: 16, st: 2, sf: 2, pf: 0, pad: 0);
+        BufPool.Return(x0);
         // ConvNeXt uses symmetric padding (3,3) in time and freq
         var (rows, tc, _) = Conv3Swash(x1, t1, f1, _c2, cin: 64, st: 1, sf: 2, pf: 0, pad: 3);
+        BufPool.Return(x1);
 
         int row = Fw * C3;
         float[] z = BufPool.Rent(tc * row);
@@ -308,6 +310,7 @@ sealed class ZapEmbed
         BufPool.Return(y);
         BufPool.Return(h);
         BufPool.Return(zb);
+        BufPool.Return(rows);
         return (output, tc);
     }
 
@@ -316,7 +319,9 @@ sealed class ZapEmbed
         int to = (t - 3) / st + 1;
         int fo = (f + 2 * pf - 3) / sf + 1;
         int n = lin.N;
-        float[] y = new float[(to + 2 * pad) * fo * n];
+        int yLen = (to + 2 * pad) * fo * n;
+        float[] y = BufPool.Rent(yLen);
+        y.AsSpan(0, yLen).Clear();
         float[] col = BufPool.Rent(to * fo * 9 * cin);
         for (int i = 0; i < to; i++)
         {

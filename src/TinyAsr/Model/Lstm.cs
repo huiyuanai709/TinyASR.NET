@@ -17,10 +17,10 @@ sealed class Lstm
 
     public void Step(float[] x, float[] h, float[] c)
     {
-        float[] gates = Ih.Apply(x, 1);
-        float[] hh = Hh.Apply(h, 1);
-        for (int i = 0; i < gates.Length; i++) gates[i] += hh[i];
         int H = Hidden;
+        float[] gates = Ih.ApplyPooled(x.AsSpan(0, Ih.K), 1);
+        float[] hh = Hh.ApplyPooled(h.AsSpan(0, Hh.K), 1);
+        for (int i = 0; i < 4 * H; i++) gates[i] += hh[i];
         for (int i = 0; i < H; i++)
         {
             float iG = Acts.Sigmoid(gates[i]);
@@ -30,6 +30,8 @@ sealed class Lstm
             c[i] = fG * c[i] + iG * gG;
             h[i] = oG * MathF.Tanh(c[i]);
         }
+        BufPool.Return(gates);
+        BufPool.Return(hh);
     }
 }
 

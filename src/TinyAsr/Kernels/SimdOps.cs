@@ -410,4 +410,37 @@ public static class SimdOps
             x[i] = 0.25f * sp - 0.08f * v - 0.07831542f;
         }
     }
+
+    /// <summary>dst[i] = src[i] * tanh(src2[i]). Uses a stable exp form of tanh.</summary>
+    public static void MulTanh(Span<float> dst, ReadOnlySpan<float> src, ReadOnlySpan<float> tanhSrc)
+    {
+        int n = dst.Length;
+        int i = 0;
+        if (Avx.IsSupported && n >= 8)
+        {
+            Vector256<float> two = Vector256.Create(2f);
+            Vector256<float> one = Vector256.Create(1f);
+            Vector256<float> lim = Vector256.Create(9f);
+            ref float dr = ref MemoryMarshal.GetReference(dst);
+            ref float sr = ref MemoryMarshal.GetReference(src);
+            ref float tr = ref MemoryMarshal.GetReference(tanhSrc);
+            for (; i <= n - 8; i += 8)
+            {
+                Vector256<float> x = Vector256.LoadUnsafe(ref Unsafe.Add(ref tr, i));
+                Vector256<float> ax = Vector256.Min(Vector256.Abs(x), lim);
+                Vector256<float> e = Vector256.Exp(Avx.Multiply(two, ax));
+                Vector256<float> th = Avx.Divide(Avx.Subtract(e, one), Avx.Add(e, one));
+                Vector256<float> sign = Vector256.ConditionalSelect(
+                    Vector256.LessThan(x, Vector256<float>.Zero),
+                    Vector256.Create(-1f),
+                    one);
+                th = Avx.Multiply(th, sign);
+                Vector256<float> s = Vector256.LoadUnsafe(ref Unsafe.Add(ref sr, i));
+                Avx.Multiply(s, th).StoreUnsafe(ref Unsafe.Add(ref dr, i));
+            }
+        }
+        for (; i < n; i++)
+            dst[i] = src[i] * MathF.Tanh(tanhSrc[i]);
+    }
+
 }

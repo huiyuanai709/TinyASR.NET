@@ -190,8 +190,10 @@ sealed class NonlinAttn
         float[] xsNew = BufPool.Rent(t * hid);
         for (int i = 0; i < t; i++)
         {
-            for (int c = 0; c < hid; c++)
-                xsNew[i * hid + c] = z[i * 3 * hid + hid + c] * Acts.Tanh(z[i * 3 * hid + c]);
+            SimdOps.MulTanh(
+                xsNew.AsSpan(i * hid, hid),
+                z.AsSpan(i * 3 * hid + hid, hid),
+                z.AsSpan(i * 3 * hid, hid));
         }
         float[] xs = LayerState.CatCache(cache, xsNew, t * hid);
         // weighted with head 0 over full (left+t) keys (SIMD axpy)
@@ -460,6 +462,7 @@ sealed class Embed
         float[] z = ConvNeXt(rows, tc + 6);
         var result = (Finish(z, tc), tc);
         BufPool.Return(z);
+        BufPool.Return(rows);
         return result;
     }
 
@@ -468,7 +471,9 @@ sealed class Embed
     {
         var (x0, t0, f0) = Conv3(feats, t, 80, 1, _c0, 1, 1, 1, 0);
         var (x1, t1, f1) = Conv3(x0, t0, f0, 8, _c1, 2, 2, 0, 0);
+        BufPool.Return(x0);
         var (rows, tc, _) = Conv3(x1, t1, f1, 32, _c2, 1, 2, 0, pad);
+        BufPool.Return(x1);
         return (rows, tc);
     }
 
@@ -479,13 +484,15 @@ sealed class Embed
     public float[] ConvNeXtStream(float[] embedCache, float[] xTc, int tc, out float[] nextCache)
     {
         int row = Fw * C3;
-        float[] rows = new float[(3 + tc) * row];
+        int rowsLen = (3 + tc) * row;
+        float[] rows = BufPool.Rent(rowsLen);
         Array.Copy(embedCache, 0, rows, 0, 3 * row);
         Array.Copy(xTc, 0, rows, 3 * row, tc * row);
         int t = tc - 3;
         float[] y = ConvNeXt(rows, tc + 3); // tIn=tc+3 → out t=tc-3
         nextCache = new float[3 * row];
         Array.Copy(rows, t * row, nextCache, 0, 3 * row);
+        BufPool.Return(rows);
         return y;
     }
 
@@ -570,7 +577,9 @@ sealed class Embed
         }
         float[] yb = lin.ApplyPooled(col.AsSpan(0, to * fo * kk), to * fo);
         Acts.SwooshR(yb.AsSpan(0, to * fo * n));
-        float[] y = new float[(to + 2 * pad) * fo * n];
+        int yLen = (to + 2 * pad) * fo * n;
+        float[] y = BufPool.Rent(yLen);
+        y.AsSpan(0, yLen).Clear();
         Array.Copy(yb, 0, y, pad * fo * n, to * fo * n);
         BufPool.Return(col);
         BufPool.Return(yb);
