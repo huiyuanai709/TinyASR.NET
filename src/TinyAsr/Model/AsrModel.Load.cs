@@ -78,6 +78,10 @@ public sealed partial class AsrModel
                 Code = w.Text.TryGetValue($"lang.{k}", out string? code) ? code : $"lang{k}",
                 Own = w.Text.TryGetValue($"lang.{k}.own", out string? own) ? own : "",
                 Units = w.Text.TryGetValue($"lang.{k}.units", out string? units) ? units : "word",
+                FullStop = w.Text.TryGetValue($"lang.{k}.full_stop", out string? fs) && fs.Length > 0 ? fs[0] : '.',
+                Quotes = w.Text.TryGetValue($"lang.{k}.quotes", out string? q) && q.Length >= 2 ? q : null,
+                Ends = w.Text.TryGetValue($"lang.{k}.ends", out string? ends) ? ends : "",
+                Trim = w.Text.TryGetValue($"lang.{k}.trim", out string? trim) ? trim : "",
             });
         }
         float[] le = w.Get("lang_embed.weight", out _);

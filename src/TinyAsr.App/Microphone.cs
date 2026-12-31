@@ -209,6 +209,8 @@ internal sealed class WinMmCapture : IMicrophoneCapture
     WaveInProc? _callback;
     Action<float[]>? _onSamples;
     volatile bool _running;
+    // Set while waveInReset returns the buffers that still hold recorded audio, so the tail is not lost.
+    volatile bool _draining;
     readonly int _headerSize = Marshal.SizeOf<WAVEHDR>();
     readonly int _bufferBytes = Microphone.SampleRate * 2 * BufferMs / 1000;
 
@@ -278,7 +280,7 @@ internal sealed class WinMmCapture : IMicrophoneCapture
     void OnWave(IntPtr hwi, uint msg, IntPtr instance, IntPtr param1, IntPtr param2)
     {
         const uint WIM_DATA = 0x3C0;
-        if (msg != WIM_DATA || !_running) return;
+        if (msg != WIM_DATA || (!_running && !_draining)) return;
         try
         {
             var hdr = Marshal.PtrToStructure<WAVEHDR>(param1);
@@ -298,7 +300,10 @@ internal sealed class WinMmCapture : IMicrophoneCapture
         if (_waveIn == IntPtr.Zero) return;
         _running = false;
         waveInStop(_waveIn);
+        // waveInReset marks the queued buffers done and sends them back with the samples recorded so far.
+        _draining = true;
         waveInReset(_waveIn);
+        _draining = false;
         for (int i = 0; i < BufferCount; i++)
         {
             if (_headers[i] != IntPtr.Zero)

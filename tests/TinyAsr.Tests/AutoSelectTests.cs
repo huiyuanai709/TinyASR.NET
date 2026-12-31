@@ -123,6 +123,11 @@ public class AutoSelectTests
         Assert.Equal(0, session.Code);
         Assert.Contains($"detected language: {detected}", session.Out);
         Assert.Contains(model, session.Out);
-        Assert.Contains("commit: " + expected, session.Out);
+        // A session commits sentence by sentence, as the upstream tinyasr session does (English: two sentences).
+        string committed = string.Join(" ", session.Out.Split('\n')
+            .Select(l => l.Trim())
+            .Where(l => l.StartsWith("commit: ", StringComparison.Ordinal))
+            .Select(l => l["commit: ".Length..].Trim()));
+        Assert.Equal(expected, committed);
     }
 }

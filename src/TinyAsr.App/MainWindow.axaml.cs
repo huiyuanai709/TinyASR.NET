@@ -14,6 +14,9 @@ public partial class MainWindow : Window
     Thread? _worker;
     volatile bool _recording;
     volatile bool _stopRequested;
+    // Last live text shown, and whether a commit came after it. Touched on the UI thread only.
+    string _lastPartial = "";
+    bool _partialCommitted = true;
     bool _modelsReady;
 
     public MainWindow()
@@ -75,6 +78,8 @@ public partial class MainWindow : Window
 
         _recording = true;
         _stopRequested = false;
+        _lastPartial = "";
+        _partialCommitted = true;
         RecordButton.Content = "Stop recording";
         StatusText.Text = $"Recording ({_mic.Backend}). Detecting language...";
         LanguageText.Text = "Detected language: listening...";
@@ -129,6 +134,13 @@ public partial class MainWindow : Window
             Ui(() =>
             {
                 RecordButton.IsEnabled = _modelsReady;
+                // The session commits the open text at finish; if anything was still live and not committed, keep it.
+                if (!_partialCommitted && _lastPartial.Any(char.IsLetterOrDigit))
+                {
+                    _committed.Add(_lastPartial);
+                    CommittedText.Text = string.Join(Environment.NewLine, _committed);
+                    _partialCommitted = true;
+                }
                 PartialText.Text = "";
             });
         }
@@ -148,12 +160,22 @@ public partial class MainWindow : Window
                     });
                     break;
                 case LiveEventKind.Partial:
-                    Ui(() => PartialText.Text = ev.Text);
-                    break;
-                case LiveEventKind.Commit:
-                    if (ev.Text.Length == 0) break;
                     Ui(() =>
                     {
+                        PartialText.Text = ev.Text;
+                        if (ev.Text.Length > 0)
+                        {
+                            _lastPartial = ev.Text;
+                            _partialCommitted = false;
+                        }
+                    });
+                    break;
+                case LiveEventKind.Commit:
+                    // Never add a line that is only punctuation (for example a lone "。").
+                    if (!ev.Text.Any(char.IsLetterOrDigit)) break;
+                    Ui(() =>
+                    {
+                        _partialCommitted = true;
                         _committed.Add(ev.Text);
                         CommittedText.Text = string.Join(Environment.NewLine, _committed);
                         PartialText.Text = "";

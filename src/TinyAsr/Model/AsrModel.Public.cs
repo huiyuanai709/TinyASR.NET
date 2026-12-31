@@ -17,6 +17,14 @@ public sealed class LangInfo
     public required string Code { get; init; }
     public string Own { get; init; } = "";
     public string Units { get; init; } = "word";
+    /// <summary>The full stop a sentence gets when the model wrote none ("lang.K.full_stop").</summary>
+    public char FullStop { get; init; } = '.';
+    /// <summary>What the model's « » are shown as ("lang.K.quotes"); null: as written.</summary>
+    public string? Quotes { get; init; }
+    /// <summary>Marks that end a sentence besides . ? ! … ។ ؟ ("lang.K.ends", Chinese 。？！).</summary>
+    public string Ends { get; init; } = "";
+    /// <summary>Trailing marks dropped before an added full stop besides , ; : — – - ، ؛ ("lang.K.trim", Chinese ，、；：).</summary>
+    public string Trim { get; init; } = "";
 }
 
 public sealed partial class AsrModel
