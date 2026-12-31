@@ -1,6 +1,12 @@
 using TinyAsr.Kernels;
 using TinyAsr.Tzf;
 
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+
 namespace TinyAsr.Zipformer;
 
 /// <summary>Streaming caches for one Zipformer layer (left-context keys / conv pads).</summary>
@@ -86,29 +92,23 @@ sealed class AttnWeights
         float[] output = new float[h * t * tk];
         for (int hh = 0; hh < h; hh++)
         {
-            // content scores
+            // content scores (SIMD dots)
             for (int i = 0; i < t; i++)
             {
+                ReadOnlySpan<float> qi = y.AsSpan(i * w + hh * qd, qd);
+                int row = hh * t * tk + i * tk;
                 for (int j = 0; j < tk; j++)
-                {
-                    float sum = 0;
-                    int qBase = i * w + hh * qd;
-                    int kBase = j * qdim + hh * qd;
-                    for (int c = 0; c < qd; c++) sum += y[qBase + c] * keys[kBase + c];
-                    output[hh * t * tk + i * tk + j] = sum;
-                }
+                    output[row + j] = SimdOps.Dot(qi, keys.AsSpan(j * qdim + hh * qd, qd));
             }
-            // position scores
+            // position scores (SIMD dots)
             for (int i = 0; i < t; i++)
             {
+                ReadOnlySpan<float> qi = y.AsSpan(i * w + 2 * qdim + hh * pd, pd);
+                int row = hh * t * tk + i * tk;
                 for (int j = 0; j < tk; j++)
                 {
                     int n = t - 1 - i + j;
-                    float sum = 0;
-                    int qBase = i * w + 2 * qdim + hh * pd;
-                    int pBase = n * h * pd + hh * pd;
-                    for (int c = 0; c < pd; c++) sum += y[qBase + c] * p[pBase + c];
-                    output[hh * t * tk + i * tk + j] += sum;
+                    output[row + j] += SimdOps.Dot(qi, p.AsSpan(n * h * pd + hh * pd, pd));
                 }
             }
             // mask + softmax
@@ -130,7 +130,10 @@ sealed class AttnWeights
                     s += e;
                 }
                 if (s > 0)
-                    for (int j = 0; j < tk; j++) output[row + j] /= s;
+                {
+                    float inv = 1f / s;
+                    for (int j = 0; j < tk; j++) output[row + j] *= inv;
+                }
             }
         }
         return output;
@@ -154,12 +157,14 @@ sealed class SelfAttn
         {
             for (int i = 0; i < t; i++)
             {
-                for (int c = 0; c < d; c++)
+                Span<float> oi = o.AsSpan(i * _heads * d + hh * d, d);
+                oi.Clear();
+                int wBase = hh * t * tk + i * tk;
+                for (int j = 0; j < tk; j++)
                 {
-                    float sum = 0;
-                    for (int j = 0; j < tk; j++)
-                        sum += wts[hh * t * tk + i * tk + j] * v[j * vd + hh * d + c];
-                    o[i * _heads * d + hh * d + c] = sum;
+                    float a = wts[wBase + j];
+                    if (a == 0f) continue;
+                    SimdOps.AddScaled(oi, v.AsSpan(j * vd + hh * d, d), a);
                 }
             }
         }
@@ -186,17 +191,20 @@ sealed class NonlinAttn
                 xsNew[i * hid + c] = z[i * 3 * hid + hid + c] * Acts.Tanh(z[i * 3 * hid + c]);
         }
         float[] xs = LayerState.CatCache(cache, xsNew);
-        // weighted with head 0 over full (left+t) keys
+        // weighted with head 0 over full (left+t) keys (SIMD axpy)
         float[] o = new float[t * hid];
         for (int i = 0; i < t; i++)
         {
-            for (int c = 0; c < hid; c++)
+            Span<float> oi = o.AsSpan(i * hid, hid);
+            oi.Clear();
+            for (int j = 0; j < tk; j++)
             {
-                float sum = 0;
-                for (int j = 0; j < tk; j++)
-                    sum += wts[i * tk + j] * xs[j * hid + c];
-                o[i * hid + c] = sum * z[i * 3 * hid + 2 * hid + c];
+                float a = wts[i * tk + j];
+                if (a == 0f) continue;
+                SimdOps.AddScaled(oi, xs.AsSpan(j * hid, hid), a);
             }
+            for (int c = 0; c < hid; c++)
+                oi[c] *= z[i * 3 * hid + 2 * hid + c];
         }
         float[] y = _out.Apply(o, t);
         TensorUtil.Add(x, y);
@@ -221,36 +229,38 @@ sealed class ConvModule
     public void AddTo(Span<float> x, int t, float[]? cache = null)
     {
         int d = _dim, k = _kernel, lp = k / 2;
-        float[] g = new float[t * d];
+        float[] g = ArrayPool<float>.Shared.Rent(t * d);
+        float[] pad = ArrayPool<float>.Shared.Rent((lp + t) * d);
+        float[] yo = ArrayPool<float>.Shared.Rent(t * d);
+        float[] btmp = ArrayPool<float>.Shared.Rent(d);
         float[] z = _inp.Apply(x, t);
+        try
+        {
         for (int i = 0; i < t; i++)
         {
             for (int c = 0; c < d; c++)
                 g[i * d + c] = z[i * 2 * d + c] * Acts.Sigmoid(z[i * 2 * d + d + c]);
         }
-        float[] pad = new float[(lp + t) * d];
+        pad.AsSpan(0, (lp + t) * d).Clear();
         if (cache is not null && cache.Length >= lp * d)
             Array.Copy(cache, 0, pad, 0, lp * d);
         Array.Copy(g, 0, pad, lp * d, t * d);
         if (cache is not null)
-            Array.Copy(pad, pad.Length - lp * d, cache, 0, lp * d);
+            Array.Copy(pad, (lp + t) * d - lp * d, cache, 0, lp * d);
         int half = lp + 1;
-        float[] yo = new float[t * d];
-        float[] btmp = new float[d];
+        yo.AsSpan(0, t * d).Clear();
         for (int i = 0; i < t; i++)
         {
-            for (int c = 0; c < d; c++) yo[i * d + c] = _causalB[c];
+            Span<float> yi = yo.AsSpan(i * d, d);
+            _causalB.AsSpan(0, d).CopyTo(yi);
             for (int u = 0; u < half; u++)
-                for (int c = 0; c < d; c++)
-                    yo[i * d + c] += _causalW[u * d + c] * pad[(i + u) * d + c];
+                SimdOps.AddProduct(yi, _causalW.AsSpan(u * d, d), pad.AsSpan((i + u) * d, d));
 
-            Array.Clear(btmp);
-            for (int c = 0; c < d; c++) btmp[c] = _chunkB[c];
+            _chunkB.AsSpan(0, d).CopyTo(btmp);
             int u0 = Math.Max(0, lp - i);
             int u1 = Math.Min(k, t + lp - i);
             for (int u = u0; u < u1; u++)
-                for (int c = 0; c < d; c++)
-                    btmp[c] += _chunkW[u * d + c] * g[(i + u - lp) * d + c];
+                SimdOps.AddProduct(btmp.AsSpan(0, d), _chunkW.AsSpan(u * d, d), g.AsSpan((i + u - lp) * d, d));
 
             int? l;
             int? rr;
@@ -262,12 +272,20 @@ sealed class ConvModule
                 float sc = 1f;
                 if (l is int lj) sc += _scale[(0 * k + lj) * d + c];
                 if (rr is int rj) sc += _scale[(1 * k + rj) * d + c];
-                yo[i * d + c] += btmp[c] * sc;
+                yi[c] += btmp[c] * sc;
             }
         }
-        Acts.SwooshR(yo);
-        float[] y = _out.Apply(yo, t);
+        Acts.SwooshR(yo.AsSpan(0, t * d));
+        float[] y = _out.Apply(yo.AsSpan(0, t * d), t);
         TensorUtil.Add(x, y);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(g);
+            ArrayPool<float>.Shared.Return(pad);
+            ArrayPool<float>.Shared.Return(yo);
+            ArrayPool<float>.Shared.Return(btmp);
+        }
     }
 }
 
@@ -474,7 +492,7 @@ sealed class Embed
                         int ff = f + df - 3;
                         ReadOnlySpan<float> ww = _dwW.AsSpan((dt * 7 + df) * C3, C3);
                         ReadOnlySpan<float> xx = rows.AsSpan((i + dt) * row + ff * C3, C3);
-                        for (int c = 0; c < C3; c++) a[c] += ww[c] * xx[c];
+                        SimdOps.AddProduct(a, ww, xx);
                     }
                 }
             }

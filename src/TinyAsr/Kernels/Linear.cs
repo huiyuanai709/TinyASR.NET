@@ -344,59 +344,43 @@ public static class Acts
     public static float[] GemmAttnQk(ReadOnlySpan<float> q, int rows, ReadOnlySpan<float> k, int tk, int dh, int kStride, int col0)
     {
         float[] scores = new float[rows * tk];
-        int vec = System.Numerics.Vector<float>.Count;
+        GemmAttnQkInto(q, rows, k, tk, dh, kStride, col0, scores);
+        return scores;
+    }
+
+    public static void GemmAttnQkInto(ReadOnlySpan<float> q, int rows, ReadOnlySpan<float> k, int tk, int dh, int kStride, int col0, Span<float> scores)
+    {
         for (int i = 0; i < rows; i++)
         {
             ReadOnlySpan<float> qi = q.Slice(i * dh, dh);
+            int row = i * tk;
             for (int j = 0; j < tk; j++)
-            {
-                ReadOnlySpan<float> kj = k.Slice(j * kStride + col0, dh);
-                float sum = 0;
-                int p = 0;
-                if (System.Numerics.Vector.IsHardwareAccelerated && dh >= vec)
-                {
-                    var acc = System.Numerics.Vector<float>.Zero;
-                    for (; p <= dh - vec; p += vec)
-                        acc += new System.Numerics.Vector<float>(qi.Slice(p)) * new System.Numerics.Vector<float>(kj.Slice(p));
-                    sum = System.Numerics.Vector.Sum(acc);
-                }
-                for (; p < dh; p++) sum += qi[p] * kj[p];
-                scores[i * tk + j] = sum;
-            }
+                scores[row + j] = SimdOps.Dot(qi, k.Slice(j * kStride + col0, dh));
         }
-        return scores;
     }
 
     /// <summary>C = att (rows x tk) @ V_strided. V layout: tk rows of v_stride, head starts at col0.</summary>
     public static float[] GemmAttnWv(ReadOnlySpan<float> att, int rows, int tk, ReadOnlySpan<float> v, int dh, int vStride, int col0)
     {
         float[] outv = new float[rows * dh];
-        int vec = System.Numerics.Vector<float>.Count;
+        GemmAttnWvInto(att, rows, tk, v, dh, vStride, col0, outv);
+        return outv;
+    }
+
+    public static void GemmAttnWvInto(ReadOnlySpan<float> att, int rows, int tk, ReadOnlySpan<float> v, int dh, int vStride, int col0, Span<float> outv)
+    {
+        outv.Slice(0, rows * dh).Clear();
         for (int i = 0; i < rows; i++)
         {
             ReadOnlySpan<float> ai = att.Slice(i * tk, tk);
-            Span<float> oi = outv.AsSpan(i * dh, dh);
-            oi.Clear();
+            Span<float> oi = outv.Slice(i * dh, dh);
             for (int j = 0; j < tk; j++)
             {
                 float a = ai[j];
-                if (a == 0) continue;
-                ReadOnlySpan<float> vj = v.Slice(j * vStride + col0, dh);
-                int p = 0;
-                if (System.Numerics.Vector.IsHardwareAccelerated && dh >= vec)
-                {
-                    var av = new System.Numerics.Vector<float>(a);
-                    for (; p <= dh - vec; p += vec)
-                    {
-                        var prev = new System.Numerics.Vector<float>(oi.Slice(p));
-                        prev += av * new System.Numerics.Vector<float>(vj.Slice(p));
-                        prev.CopyTo(oi.Slice(p));
-                    }
-                }
-                for (; p < dh; p++) oi[p] += a * vj[p];
+                if (a == 0f) continue;
+                SimdOps.AddScaled(oi, v.Slice(j * vStride + col0, dh), a);
             }
         }
-        return outv;
     }
 
     public static void RelPe(float v, int dim, Span<float> output)

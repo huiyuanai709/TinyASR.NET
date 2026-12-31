@@ -1,3 +1,4 @@
+using System.Buffers;
 using TinyAsr.Kernels;
 using TinyAsr.Tzf;
 
@@ -476,17 +477,19 @@ sealed class ZapAttn
         }
         Acts.SigmoidInPlace(gIn);
         Acts.SigmoidInPlace(gOut);
-        for (int i = 0; i < vAll.Length; i++) vAll[i] *= gIn[i];
+        SimdOps.Multiply(vAll, vAll, gIn);
 
         float[] wm = new float[t * vdim];
         float[] cumsum = new float[vdim];
         for (int i = 0; i < t; i++)
         {
             float invN = 1f / (i + 1);
+            Span<float> vi = vAll.AsSpan(i * vdim, vdim);
+            Span<float> wi = wm.AsSpan(i * vdim, vdim);
             for (int c = 0; c < vdim; c++)
             {
-                cumsum[c] += vAll[i * vdim + c];
-                wm[i * vdim + c] = cumsum[c] * invN * _wmW[c];
+                cumsum[c] += vi[c];
+                wi[c] = cumsum[c] * invN * _wmW[c];
             }
         }
 
@@ -494,72 +497,80 @@ sealed class ZapAttn
         float[] outV = new float[t * vdim];
         float[] headOuts = new float[h * t * vd];
 
-        for (int hi = 0; hi < h; hi++)
+        float[] qh = ArrayPool<float>.Shared.Rent(t * qd);
+        float[] ph = ArrayPool<float>.Shared.Rent(t * pd);
+        float[] scores = ArrayPool<float>.Shared.Rent(t * t);
+        float[] posAll = ArrayPool<float>.Shared.Rent(t * nLags);
+        float[] rwbCols = ArrayPool<float>.Shared.Rent(nLags * pd);
+        float[] oh = ArrayPool<float>.Shared.Rent(t * vd);
+        try
         {
-            float[] qh = new float[t * qd];
-            float[] ph = new float[t * pd];
-            for (int i = 0; i < t; i++)
+            for (int hi = 0; hi < h; hi++)
             {
-                int row = i * qkpDim;
-                for (int c = 0; c < qd; c++)
-                    qh[i * qd + c] = qkp[row + hi * qd + c] * kScale;
-                Array.Copy(qkp, row + 2 * qdim + hi * pd, ph, i * pd, pd);
+                for (int i = 0; i < t; i++)
+                {
+                    int row = i * qkpDim;
+                    for (int c = 0; c < qd; c++)
+                        qh[i * qd + c] = qkp[row + hi * qd + c] * kScale;
+                    Array.Copy(qkp, row + 2 * qdim + hi * pd, ph, i * pd, pd);
+                }
+
+                Acts.GemmAttnQkInto(qh.AsSpan(0, t * qd), t, qkp, t, qd, qkpDim, qdim + hi * qd, scores.AsSpan(0, t * t));
+
+                int rwbOff = hi * pd * nLags;
+                for (int r = 0; r < pd; r++)
+                    for (int c = 0; c < nLags; c++)
+                        rwbCols[c * pd + r] = rwb[rwbOff + r * nLags + c];
+                Gemm.MultiplyAT(ph.AsSpan(0, t * pd), rwbCols.AsSpan(0, nLags * pd), posAll.AsSpan(0, t * nLags), t, pd, nLags, null);
+
+                for (int i = 0; i < t; i++)
+                {
+                    Span<float> srow = scores.AsSpan(i * t, t);
+                    int prow0 = i * nLags + (t - 1 - i);
+                    int loJ = 0, hiJ = t;
+                    if (chunkS > 0)
+                    {
+                        int tc = i / chunkS;
+                        int loC = Math.Max(0, tc - leftChunks);
+                        loJ = loC * chunkS;
+                        hiJ = Math.Min((tc + 1) * chunkS, t);
+                    }
+                    if (loJ == 0 && hiJ == t)
+                    {
+                        for (int j = 0; j < t; j++) srow[j] += posAll[prow0 + j];
+                    }
+                    else
+                    {
+                        for (int j = 0; j < t; j++)
+                            srow[j] = (j < loJ || j >= hiJ) ? -1000f : srow[j] + posAll[prow0 + j];
+                    }
+                    Acts.SoftmaxInPlace(srow);
+                }
+
+                Acts.GemmAttnWvInto(scores.AsSpan(0, t * t), t, t, vAll, vd, vdim, hi * vd, oh.AsSpan(0, t * vd));
+                oh.AsSpan(0, t * vd).CopyTo(headOuts.AsSpan(hi * t * vd, t * vd));
             }
-
-            // scores = qh @ kh^T ; K is in qkp at offset qdim + hi*qd
-            float[] scores = Acts.GemmAttnQk(qh, t, qkp, t, qd, qkpDim, qdim + hi * qd);
-
-            // pos_all = ph @ rwb_h ; rwb_h is (pd x n_lags) stored row-major in rwb
-            // MultiplyAT: C[t, n_lags] = ph[t, pd] * rwb_h[n_lags, pd]^T
-            // But rwb_h is stored as pd x n_lags row-major = rows of length n_lags.
-            // We need ph (t x pd) @ rwb_panel where rwb_panel is pd x n_lags.
-            // Equivalent: for each lag, score += ph · rwb_col(lag)
-            float[] posAll = new float[t * nLags];
-            int rwbOff = hi * pd * nLags;
-            // Build B as n_lags rows of pd: transpose of pd x n_lags
-            float[] rwbCols = new float[nLags * pd];
-            for (int r = 0; r < pd; r++)
-                for (int c = 0; c < nLags; c++)
-                    rwbCols[c * pd + r] = rwb[rwbOff + r * nLags + c];
-            Gemm.MultiplyAT(ph, rwbCols, posAll, t, pd, nLags, null);
-
-            for (int i = 0; i < t; i++)
-            {
-                Span<float> srow = scores.AsSpan(i * t, t);
-                int prow0 = i * nLags + (t - 1 - i);
-                int loJ = 0, hiJ = t;
-                if (chunkS > 0)
-                {
-                    int tc = i / chunkS;
-                    int loC = Math.Max(0, tc - leftChunks);
-                    loJ = loC * chunkS;
-                    hiJ = Math.Min((tc + 1) * chunkS, t);
-                }
-                if (loJ == 0 && hiJ == t)
-                {
-                    for (int j = 0; j < t; j++) srow[j] += posAll[prow0 + j];
-                }
-                else
-                {
-                    for (int j = 0; j < t; j++)
-                        srow[j] = (j < loJ || j >= hiJ) ? -1000f : srow[j] + posAll[prow0 + j];
-                }
-                Acts.SoftmaxInPlace(srow);
-            }
-
-            float[] oh = Acts.GemmAttnWv(scores, t, t, vAll, vd, vdim, hi * vd);
-            oh.AsSpan().CopyTo(headOuts.AsSpan(hi * t * vd, t * vd));
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(qh);
+            ArrayPool<float>.Shared.Return(ph);
+            ArrayPool<float>.Shared.Return(scores);
+            ArrayPool<float>.Shared.Return(posAll);
+            ArrayPool<float>.Shared.Return(rwbCols);
+            ArrayPool<float>.Shared.Return(oh);
         }
 
         for (int hi = 0; hi < h; hi++)
         {
-            ReadOnlySpan<float> oh = headOuts.AsSpan(hi * t * vd, t * vd);
+            ReadOnlySpan<float> head = headOuts.AsSpan(hi * t * vd, t * vd);
             for (int i = 0; i < t; i++)
-                oh.Slice(i * vd, vd).CopyTo(outV.AsSpan(i * vdim + hi * vd, vd));
+                head.Slice(i * vd, vd).CopyTo(outV.AsSpan(i * vdim + hi * vd, vd));
         }
 
         for (int i = 0; i < t * vdim; i++)
-            outV[i] = (outV[i] + wm[i]) * gOut[i];
+            outV[i] += wm[i];
+        SimdOps.Multiply(outV, outV, gOut);
         return _out.Apply(outV, t);
     }
 }
