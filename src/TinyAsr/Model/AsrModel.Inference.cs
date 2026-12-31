@@ -504,26 +504,16 @@ public sealed partial class AsrModel
             foreach ((float score, int hi, int k, float lp) in cand)
             {
                 uint id = ids[k];
-                // Blank does not change decoder state. Share that immutable-until-later state
-                // only for the blank child, and only by giving it the parent object after
-                // non-blank children have cloned. Handled below.
-                Hyp hy = id == 0 ? hyps[hi] : hyps[hi].Clone();
-                if (id == 0)
+                // Blank and non-blank both start by sharing the parent decoder. Non-blank
+                // clones only when Advance would mutate a Dec still referenced elsewhere.
+                Hyp hy = new Hyp
                 {
-                    // Parent may also be expanded into other children, and a later frame mutates
-                    // decoder state. Copy the hypothesis shell but share decoder arrays only if
-                    // this blank is the sole continuation. Safer: clone tokens, share decoder
-                    // state because blank never calls Advance, and parent is discarded after
-                    // this frame. Other children already cloned decoder state.
-                    hy = new Hyp
-                    {
-                        Dec = hyps[hi].Dec,
-                        LogP = hyps[hi].LogP,
-                        Toks = new List<AsrToken>(hyps[hi].Toks),
-                        Pending = hyps[hi].Pending,
-                        Ctx = hyps[hi].Ctx,
-                    };
-                }
+                    Dec = hyps[hi].Dec,
+                    LogP = hyps[hi].LogP,
+                    Toks = new List<AsrToken>(hyps[hi].Toks),
+                    Pending = hyps[hi].Pending,
+                    Ctx = hyps[hi].Ctx,
+                };
                 hy.LogP = score;
                 if (id != 0)
                 {
@@ -544,14 +534,17 @@ public sealed partial class AsrModel
                 }
                 else next.Add(hy);
             }
+            // Drop parents before Advance so they are not treated as Dec sharers.
+            hyps.Clear();
+            hyps.AddRange(next);
             foreach (Hyp hy in next)
             {
                 if (!hy.Pending) continue;
                 hy.Pending = false;
+                if (DecShared(hy.Dec, hy, next))
+                    hy.Dec = hy.Dec.Clone();
                 Advance(hy.Dec, hy.Toks[^1].Id);
             }
-            hyps.Clear();
-            hyps.AddRange(next);
             BufPool.Return(hrows);
             BufPool.Return(lg);
         }
@@ -613,6 +606,8 @@ public sealed partial class AsrModel
                 {
                     if (!hy.Pending) continue;
                     hy.Pending = false;
+                    if (DecShared(hy.Dec, hy, cur, done, buckets))
+                        hy.Dec = hy.Dec.Clone();
                     Advance(hy.Dec, hy.Toks[^1].Id);
                 }
 
@@ -660,22 +655,15 @@ public sealed partial class AsrModel
                     foreach ((float score, int k, int d) in cand)
                     {
                         uint id = ids[k];
-                        Hyp nhy;
-                        if (id == 0)
+                        // Share decoder state for blank and non-blank; clone on Advance if shared.
+                        Hyp nhy = new Hyp
                         {
-                            // Blank leaves decoder state unchanged, and the parent is not kept.
-                            // Share decoder state; copy the token list so a later emission cannot
-                            // mutate another hypothesis.
-                            nhy = new Hyp
-                            {
-                                Dec = hy.Dec,
-                                LogP = hy.LogP,
-                                Toks = new List<AsrToken>(hy.Toks),
-                                Pending = hy.Pending,
-                                Ctx = hy.Ctx,
-                            };
-                        }
-                        else nhy = hy.Clone();
+                            Dec = hy.Dec,
+                            LogP = hy.LogP,
+                            Toks = new List<AsrToken>(hy.Toks),
+                            Pending = hy.Pending,
+                            Ctx = hy.Ctx,
+                        };
                         nhy.LogP = score;
                         if (id != 0)
                         {
@@ -703,6 +691,8 @@ public sealed partial class AsrModel
                 if (hy.Pending)
                 {
                     hy.Pending = false;
+                    if (DecShared(hy.Dec, hy, cur, done, buckets))
+                        hy.Dec = hy.Dec.Clone();
                     Advance(hy.Dec, hy.Toks[^1].Id);
                 }
                 if (i + 1 >= t) Push(done, hy);
@@ -715,6 +705,29 @@ public sealed partial class AsrModel
         }
         BufPool.Return(ep);
         return Hyp.Best(done);
+    }
+
+    static bool DecShared(DecodingState dec, Hyp self, List<Hyp> list)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            Hyp o = list[i];
+            if (!ReferenceEquals(o, self) && ReferenceEquals(o.Dec, dec))
+                return true;
+        }
+        return false;
+    }
+
+    static bool DecShared(DecodingState dec, Hyp self, List<Hyp> cur, List<Hyp> done, List<Hyp>[] buckets)
+    {
+        if (DecShared(dec, self, cur) || DecShared(dec, self, done))
+            return true;
+        for (int b = 0; b < buckets.Length; b++)
+        {
+            if (DecShared(dec, self, buckets[b]))
+                return true;
+        }
+        return false;
     }
 }
 

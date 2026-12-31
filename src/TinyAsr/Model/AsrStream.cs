@@ -64,9 +64,11 @@ public sealed class AsrStream
         while (_chunks * step + win <= _nFeat)
         {
             int s = _chunks * step - _feat0;
-            float[] slice = new float[win * Fbank.Bins];
-            for (int i = 0; i < slice.Length; i++) slice[i] = _feats[s * Fbank.Bins + i];
-            output.AddRange(Chunk(slice));
+            int sliceLen = win * Fbank.Bins;
+            float[] slice = BufPool.Rent(sliceLen);
+            for (int i = 0; i < sliceLen; i++) slice[i] = _feats[s * Fbank.Bins + i];
+            try { output.AddRange(Chunk(slice, win)); }
+            finally { BufPool.Return(slice); }
             _chunks++;
         }
 
@@ -88,45 +90,57 @@ public sealed class AsrStream
 
     public List<AsrToken> Finish()
     {
-        float[] pad = new float[Math.Max(Window * 160, 16000)];
-        var output = Accept(pad);
+        float[] pad = BufPool.Rent(Math.Max(Window * 160, 16000));
+        pad.AsSpan(0, Math.Max(Window * 160, 16000)).Clear();
+        List<AsrToken> output;
+        try { output = Accept(pad.AsSpan(0, Math.Max(Window * 160, 16000))); }
+        finally { BufPool.Return(pad); }
         _finished = true;
         output.AddRange(Accept(ReadOnlySpan<float>.Empty));
         return output;
     }
 
-    List<AsrToken> Chunk(float[] feats)
+    List<AsrToken> Chunk(float[] feats, int win)
     {
-        int win = Window;
         if (_isZap)
         {
             int step = Step;
             int maxF = 2 * (_m.LeftContext + _m.ChunkSize) + 16;
+            int featNeed = win * Fbank.Bins;
             if (_zapFeats.Count == 0)
             {
-                for (int i = 0; i < win * Fbank.Bins; i++) _zapFeats.Add(feats[i]);
+                for (int i = 0; i < featNeed; i++) _zapFeats.Add(feats[i]);
             }
             else
             {
                 int tailStart = (win - step) * Fbank.Bins;
-                for (int i = tailStart; i < win * Fbank.Bins; i++) _zapFeats.Add(feats[i]);
+                for (int i = tailStart; i < featNeed; i++) _zapFeats.Add(feats[i]);
                 int curF = _zapFeats.Count / Fbank.Bins;
                 if (curF > maxF)
                     _zapFeats.RemoveRange(0, (curF - maxF) * Fbank.Bins);
             }
 
             int nf = _zapFeats.Count / Fbank.Bins;
-            float[] zapArr = _zapFeats.ToArray();
+            int zapLen = nf * Fbank.Bins;
+            float[] zapArr = BufPool.Rent(zapLen);
+            CollectionsMarshalAsSpan(_zapFeats).Slice(0, zapLen).CopyTo(zapArr.AsSpan(0, zapLen));
             var (enc, te) = _m.EncodeZapStream(zapArr, nf, _lang);
+            BufPool.Return(zapArr);
             int outStep = Math.Max(_m.ChunkSize / 2, 1);
             int take = Math.Min(outStep, te);
-            if (take == 0) return [];
+            if (take == 0)
+            {
+                if (enc.Length > 0) BufPool.Return(enc);
+                return [];
+            }
             int encDim = _m.EncoderDim;
             int off = (te - take) * encDim;
-            float[] slice = new float[take * encDim];
-            Array.Copy(enc, off, slice, 0, slice.Length);
+            int sliceLen = take * encDim;
+            float[] slice = BufPool.Rent(sliceLen);
+            Array.Copy(enc, off, slice, 0, sliceLen);
             uint frame0 = (uint)(_chunks * outStep);
             var emitted = _m.GreedyStream(slice, take, _lang, _dec, frame0);
+            BufPool.Return(slice);
             if (enc.Length > 0) BufPool.Return(enc);
             return emitted;
         }

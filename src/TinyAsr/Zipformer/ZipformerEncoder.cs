@@ -499,8 +499,17 @@ sealed class Embed
         Array.Copy(xTc, 0, rows, 3 * row, tc * row);
         int t = tc - 3;
         float[] y = ConvNeXt(rows, tc + 3); // tIn=tc+3 → out t=tc-3
-        nextCache = new float[3 * row];
-        Array.Copy(rows, t * row, nextCache, 0, 3 * row);
+        // Reuse the caller's cache buffer when it already has the right length.
+        if (embedCache.Length == 3 * row)
+        {
+            Array.Copy(rows, t * row, embedCache, 0, 3 * row);
+            nextCache = embedCache;
+        }
+        else
+        {
+            nextCache = new float[3 * row];
+            Array.Copy(rows, t * row, nextCache, 0, 3 * row);
+        }
         BufPool.Return(rows);
         return y;
     }
