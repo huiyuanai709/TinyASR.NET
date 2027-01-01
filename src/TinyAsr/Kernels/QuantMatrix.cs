@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Wasm;
 using System.Runtime.Intrinsics.X86;
 
 namespace TinyAsr.Kernels;
@@ -23,8 +24,12 @@ public sealed class QuantMatrix
     public int Group { get; }
     readonly sbyte[] _codes;
     readonly float[] _scales;
+    readonly bool _isInt4;
 
     public QuantMatrix(int n, int k, int group, sbyte[] codes, float[] scales)
+        : this(n, k, group, codes, scales, isInt4: false) { }
+
+    QuantMatrix(int n, int k, int group, sbyte[] codes, float[] scales, bool isInt4)
     {
         if (n <= 0 || k <= 0 || group <= 0 || k % group != 0)
             throw new ArgumentException("invalid quant shape");
@@ -35,6 +40,7 @@ public sealed class QuantMatrix
         Group = group;
         _codes = codes;
         _scales = scales;
+        _isInt4 = isInt4;
     }
 
     public static QuantMatrix FromTzf(int rows, int cols, int rowStride, int bits, int group, ReadOnlySpan<byte> raw, ReadOnlySpan<float> scales)
@@ -45,25 +51,51 @@ public sealed class QuantMatrix
         int ng = cols / group;
         float[] sc = new float[rows * ng];
         int scaleRowGroups = rowStride / group;
-        for (int r = 0; r < rows; r++)
+        if (rowStride == cols)
         {
-            for (int c = 0; c < cols; c++)
+            int total = rows * cols;
+            if (bits == 8)
             {
-                int idx = r * rowStride + c;
-                sbyte code;
-                if (bits == 8) code = unchecked((sbyte)raw[idx]);
-                else
-                {
-                    byte b = raw[idx / 2];
-                    int nib = (idx % 2 == 0) ? (b & 15) : (b >> 4);
-                    code = (sbyte)(nib - 8);
-                }
-                codes[r * cols + c] = code;
+                MemoryMarshal.Cast<byte, sbyte>(raw.Slice(0, total)).CopyTo(codes);
             }
-            for (int g = 0; g < ng; g++)
-                sc[r * ng + g] = scales[r * scaleRowGroups + g];
+            else
+            {
+                int pairs = total >> 1;
+                ref byte rawRef = ref MemoryMarshal.GetReference(raw);
+                ref sbyte dstRef = ref codes[0];
+                for (int p = 0; p < pairs; p++)
+                {
+                    byte b = Unsafe.Add(ref rawRef, p);
+                    Unsafe.Add(ref dstRef, p * 2) = (sbyte)((b & 15) - 8);
+                    Unsafe.Add(ref dstRef, p * 2 + 1) = (sbyte)((b >> 4) - 8);
+                }
+                if ((total & 1) != 0)
+                    codes[total - 1] = (sbyte)((raw[pairs] & 15) - 8);
+            }
+            scales.Slice(0, rows * ng).CopyTo(sc);
         }
-        return new QuantMatrix(rows, cols, group, codes, sc);
+        else
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                for (int c = 0; c < cols; c++)
+                {
+                    int idx = r * rowStride + c;
+                    sbyte code;
+                    if (bits == 8) code = unchecked((sbyte)raw[idx]);
+                    else
+                    {
+                        byte b = raw[idx / 2];
+                        int nib = (idx % 2 == 0) ? (b & 15) : (b >> 4);
+                        code = (sbyte)(nib - 8);
+                    }
+                    codes[r * cols + c] = code;
+                }
+                for (int g = 0; g < ng; g++)
+                    sc[r * ng + g] = scales[r * scaleRowGroups + g];
+            }
+        }
+        return new QuantMatrix(rows, cols, group, codes, sc, isInt4: bits == 4);
     }
 
     public float[] Materialize()
@@ -87,7 +119,15 @@ public sealed class QuantMatrix
             else bias.AsSpan(0, N).CopyTo(y.Slice(i * N, N));
         }
 
+        if (m == 0) return;
+
         int ng = K / Group;
+        if (PackedSimd.IsSupported && (Group & 15) == 0)
+        {
+            GemmInt8PackedSimd(a, m, y, ng);
+            return;
+        }
+
         bool use512 = Avx512F.IsSupported && N >= PanelAvx512;
         int panelW = use512 ? PanelAvx512 : PanelAvx2;
         float[] panel = ArrayPool<float>.Shared.Rent(K * panelW);
@@ -113,6 +153,8 @@ public sealed class QuantMatrix
                         GemmPanelScalar(a, m, y, j0 + PanelAvx2, width - PanelAvx2, panel, panelW, PanelAvx2);
                     }
                 }
+                else if (width == PanelAvx2 && Vector128.IsHardwareAccelerated)
+                    GemmPanel128(a, m, y, j0, panel, panelW);
                 else
                     GemmPanelScalar(a, m, y, j0, width, panel, panelW, 0);
             }
@@ -121,6 +163,294 @@ public sealed class QuantMatrix
         {
             ArrayPool<float>.Shared.Return(panel);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    void GemmInt8PackedSimd(ReadOnlySpan<float> a, int m, Span<float> y, int ng)
+    {
+        int k = K;
+        int n = N;
+        int group = Group;
+        sbyte[] qa = ArrayPool<sbyte>.Shared.Rent(m * k);
+        float[] sa = ArrayPool<float>.Shared.Rent(m * ng);
+        try
+        {
+            // Quantize activations A (m x k) per group of 'group' columns into int8 (-127..127)
+            ref float aRef = ref MemoryMarshal.GetReference(a);
+            ref sbyte qaRef = ref qa[0];
+            ref float saRef = ref sa[0];
+
+            for (int i = 0; i < m; i++)
+            {
+                int rowA = i * k;
+                int rowS = i * ng;
+                for (int g = 0; g < ng; g++)
+                {
+                    int c0 = rowA + g * group;
+                    Vector128<float> vmax = Vector128<float>.Zero;
+                    for (int p = 0; p < group; p += 16)
+                    {
+                        Vector128<float> m0 = PackedSimd.Abs(Vector128.LoadUnsafe(ref aRef, (nuint)(c0 + p)));
+                        Vector128<float> m1 = PackedSimd.Abs(Vector128.LoadUnsafe(ref aRef, (nuint)(c0 + p + 4)));
+                        Vector128<float> m2 = PackedSimd.Abs(Vector128.LoadUnsafe(ref aRef, (nuint)(c0 + p + 8)));
+                        Vector128<float> m3 = PackedSimd.Abs(Vector128.LoadUnsafe(ref aRef, (nuint)(c0 + p + 12)));
+                        vmax = PackedSimd.PseudoMax(vmax, PackedSimd.PseudoMax(PackedSimd.PseudoMax(m0, m1), PackedSimd.PseudoMax(m2, m3)));
+                    }
+                    float maxAbs = MathF.Max(MathF.Max(vmax.GetElement(0), vmax.GetElement(1)), MathF.Max(vmax.GetElement(2), vmax.GetElement(3)));
+                    if (maxAbs == 0f)
+                    {
+                        Unsafe.Add(ref saRef, rowS + g) = 0f;
+                        qa.AsSpan(c0, group).Clear();
+                        continue;
+                    }
+                    Unsafe.Add(ref saRef, rowS + g) = maxAbs * (1f / 127f);
+                    Vector128<float> invV = Vector128.Create(127f / maxAbs);
+                    for (int p = 0; p < group; p += 16)
+                    {
+                        Vector128<int> q0 = PackedSimd.ConvertToInt32Saturate(PackedSimd.RoundToNearest(Vector128.LoadUnsafe(ref aRef, (nuint)(c0 + p)) * invV));
+                        Vector128<int> q1 = PackedSimd.ConvertToInt32Saturate(PackedSimd.RoundToNearest(Vector128.LoadUnsafe(ref aRef, (nuint)(c0 + p + 4)) * invV));
+                        Vector128<int> q2 = PackedSimd.ConvertToInt32Saturate(PackedSimd.RoundToNearest(Vector128.LoadUnsafe(ref aRef, (nuint)(c0 + p + 8)) * invV));
+                        Vector128<int> q3 = PackedSimd.ConvertToInt32Saturate(PackedSimd.RoundToNearest(Vector128.LoadUnsafe(ref aRef, (nuint)(c0 + p + 12)) * invV));
+                        Vector128<short> s0 = PackedSimd.ConvertNarrowingSaturateSigned(q0, q1);
+                        Vector128<short> s1 = PackedSimd.ConvertNarrowingSaturateSigned(q2, q3);
+                        PackedSimd.ConvertNarrowingSaturateSigned(s0, s1).StoreUnsafe(ref qaRef, (nuint)(c0 + p));
+                    }
+                }
+            }
+
+            ref sbyte wRef = ref _codes[0];
+            ref float swRef = ref _scales[0];
+            ref float yRef = ref MemoryMarshal.GetReference(y);
+
+            int j0 = 0;
+            for (; j0 <= n - 4; j0 += 4)
+            {
+                int wOff0 = j0 * k, wOff1 = (j0 + 1) * k, wOff2 = (j0 + 2) * k, wOff3 = (j0 + 3) * k;
+                int sOff0 = j0 * ng, sOff1 = (j0 + 1) * ng, sOff2 = (j0 + 2) * ng, sOff3 = (j0 + 3) * ng;
+
+                int i = 0;
+                for (; i <= m - 2; i += 2)
+                {
+                    int aOff0 = i * k, aOff1 = (i + 1) * k;
+                    int saOff0 = i * ng, saOff1 = (i + 1) * ng;
+                    Vector128<float> f0 = Vector128<float>.Zero;
+                    Vector128<float> f1 = Vector128<float>.Zero;
+
+                    bool fastInt4 = _isInt4 && group <= 128;
+                    for (int g = 0; g < ng; g++)
+                    {
+                        int c0 = g * group;
+                        Vector128<int> d00, d01, d02, d03, d10, d11, d12, d13;
+                        if (fastInt4)
+                        {
+                            // |a| <= 127, |w| <= 8 => |a*w| <= 1016; up to 16 steps of (lo+hi) = 32 products <= 32512 < 32767.
+                            Vector128<short> s00 = Vector128<short>.Zero, s01 = Vector128<short>.Zero, s02 = Vector128<short>.Zero, s03 = Vector128<short>.Zero;
+                            Vector128<short> s10 = Vector128<short>.Zero, s11 = Vector128<short>.Zero, s12 = Vector128<short>.Zero, s13 = Vector128<short>.Zero;
+                            for (int p = 0; p < group; p += 16)
+                            {
+                                int cp = c0 + p;
+                                Vector128<sbyte> va0 = Vector128.LoadUnsafe(ref qaRef, (nuint)(aOff0 + cp));
+                                Vector128<sbyte> va1 = Vector128.LoadUnsafe(ref qaRef, (nuint)(aOff1 + cp));
+
+                                Vector128<sbyte> vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff0 + cp));
+                                s00 += PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw);
+                                s10 += PackedSimd.MultiplyWideningLower(va1, vw) + PackedSimd.MultiplyWideningUpper(va1, vw);
+
+                                vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff1 + cp));
+                                s01 += PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw);
+                                s11 += PackedSimd.MultiplyWideningLower(va1, vw) + PackedSimd.MultiplyWideningUpper(va1, vw);
+
+                                vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff2 + cp));
+                                s02 += PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw);
+                                s12 += PackedSimd.MultiplyWideningLower(va1, vw) + PackedSimd.MultiplyWideningUpper(va1, vw);
+
+                                vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff3 + cp));
+                                s03 += PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw);
+                                s13 += PackedSimd.MultiplyWideningLower(va1, vw) + PackedSimd.MultiplyWideningUpper(va1, vw);
+                            }
+                            d00 = PackedSimd.AddPairwiseWidening(s00); d01 = PackedSimd.AddPairwiseWidening(s01);
+                            d02 = PackedSimd.AddPairwiseWidening(s02); d03 = PackedSimd.AddPairwiseWidening(s03);
+                            d10 = PackedSimd.AddPairwiseWidening(s10); d11 = PackedSimd.AddPairwiseWidening(s11);
+                            d12 = PackedSimd.AddPairwiseWidening(s12); d13 = PackedSimd.AddPairwiseWidening(s13);
+                        }
+                        else
+                        {
+                            d00 = Vector128<int>.Zero; d01 = Vector128<int>.Zero; d02 = Vector128<int>.Zero; d03 = Vector128<int>.Zero;
+                            d10 = Vector128<int>.Zero; d11 = Vector128<int>.Zero; d12 = Vector128<int>.Zero; d13 = Vector128<int>.Zero;
+                            for (int p = 0; p < group; p += 16)
+                            {
+                                int cp = c0 + p;
+                                Vector128<sbyte> va0 = Vector128.LoadUnsafe(ref qaRef, (nuint)(aOff0 + cp));
+                                Vector128<sbyte> va1 = Vector128.LoadUnsafe(ref qaRef, (nuint)(aOff1 + cp));
+
+                                Vector128<sbyte> vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff0 + cp));
+                                d00 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw));
+                                d10 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va1, vw) + PackedSimd.MultiplyWideningUpper(va1, vw));
+
+                                vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff1 + cp));
+                                d01 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw));
+                                d11 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va1, vw) + PackedSimd.MultiplyWideningUpper(va1, vw));
+
+                                vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff2 + cp));
+                                d02 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw));
+                                d12 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va1, vw) + PackedSimd.MultiplyWideningUpper(va1, vw));
+
+                                vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff3 + cp));
+                                d03 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw));
+                                d13 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va1, vw) + PackedSimd.MultiplyWideningUpper(va1, vw));
+                            }
+                        }
+
+                        Vector128<float> sw = Vector128.Create(
+                            Unsafe.Add(ref swRef, sOff0 + g),
+                            Unsafe.Add(ref swRef, sOff1 + g),
+                            Unsafe.Add(ref swRef, sOff2 + g),
+                            Unsafe.Add(ref swRef, sOff3 + g));
+                        Vector128<int> sum0 = Vector128.Create(Vector128.Sum(d00), Vector128.Sum(d01), Vector128.Sum(d02), Vector128.Sum(d03));
+                        Vector128<int> sum1 = Vector128.Create(Vector128.Sum(d10), Vector128.Sum(d11), Vector128.Sum(d12), Vector128.Sum(d13));
+                        f0 += PackedSimd.ConvertToSingle(sum0) * (sw * Vector128.Create(Unsafe.Add(ref saRef, saOff0 + g)));
+                        f1 += PackedSimd.ConvertToSingle(sum1) * (sw * Vector128.Create(Unsafe.Add(ref saRef, saOff1 + g)));
+                    }
+
+                    ref float y0 = ref Unsafe.Add(ref yRef, i * n + j0);
+                    (Vector128.LoadUnsafe(ref y0) + f0).StoreUnsafe(ref y0);
+                    ref float y1 = ref Unsafe.Add(ref yRef, (i + 1) * n + j0);
+                    (Vector128.LoadUnsafe(ref y1) + f1).StoreUnsafe(ref y1);
+                }
+
+                for (; i < m; i++)
+                {
+                    int aOff0 = i * k;
+                    int saOff0 = i * ng;
+                    Vector128<float> f0 = Vector128<float>.Zero;
+
+                    for (int g = 0; g < ng; g++)
+                    {
+                        int c0 = g * group;
+                        Vector128<int> d00 = Vector128<int>.Zero, d01 = Vector128<int>.Zero, d02 = Vector128<int>.Zero, d03 = Vector128<int>.Zero;
+
+                        for (int p = 0; p < group; p += 16)
+                        {
+                            int cp = c0 + p;
+                            Vector128<sbyte> va0 = Vector128.LoadUnsafe(ref qaRef, (nuint)(aOff0 + cp));
+
+                            Vector128<sbyte> vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff0 + cp));
+                            d00 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw));
+
+                            vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff1 + cp));
+                            d01 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw));
+
+                            vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff2 + cp));
+                            d02 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw));
+
+                            vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff3 + cp));
+                            d03 += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va0, vw) + PackedSimd.MultiplyWideningUpper(va0, vw));
+                        }
+
+                        Vector128<float> sw = Vector128.Create(
+                            Unsafe.Add(ref swRef, sOff0 + g),
+                            Unsafe.Add(ref swRef, sOff1 + g),
+                            Unsafe.Add(ref swRef, sOff2 + g),
+                            Unsafe.Add(ref swRef, sOff3 + g));
+                        Vector128<int> sum0 = Vector128.Create(Vector128.Sum(d00), Vector128.Sum(d01), Vector128.Sum(d02), Vector128.Sum(d03));
+                        f0 += PackedSimd.ConvertToSingle(sum0) * (sw * Vector128.Create(Unsafe.Add(ref saRef, saOff0 + g)));
+                    }
+
+                    ref float y0 = ref Unsafe.Add(ref yRef, i * n + j0);
+                    (Vector128.LoadUnsafe(ref y0) + f0).StoreUnsafe(ref y0);
+                }
+            }
+
+            for (; j0 < n; j0++)
+            {
+                int wOff = j0 * k;
+                int sOff = j0 * ng;
+                for (int i = 0; i < m; i++)
+                {
+                    int aOff = i * k;
+                    int saOff = i * ng;
+                    float sum = 0f;
+                    for (int g = 0; g < ng; g++)
+                    {
+                        int c0 = g * group;
+                        Vector128<int> d = Vector128<int>.Zero;
+                        for (int p = 0; p < group; p += 16)
+                        {
+                            int cp = c0 + p;
+                            Vector128<sbyte> va = Vector128.LoadUnsafe(ref qaRef, (nuint)(aOff + cp));
+                            Vector128<sbyte> vw = Vector128.LoadUnsafe(ref wRef, (nuint)(wOff + cp));
+                            d += PackedSimd.AddPairwiseWidening(PackedSimd.MultiplyWideningLower(va, vw) + PackedSimd.MultiplyWideningUpper(va, vw));
+                        }
+                        sum += Vector128.Sum(d) * (Unsafe.Add(ref saRef, saOff + g) * Unsafe.Add(ref swRef, sOff + g));
+                    }
+                    Unsafe.Add(ref yRef, i * n + j0) += sum;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<sbyte>.Shared.Return(qa);
+            ArrayPool<float>.Shared.Return(sa);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    void GemmPanel128(ReadOnlySpan<float> a, int m, Span<float> y, int j0, float[] panel, int panelStride)
+    {
+        ref float aBase = ref MemoryMarshal.GetReference(a);
+        ref float pBase = ref panel[0];
+        ref float yBase = ref MemoryMarshal.GetReference(y);
+        int k = K;
+        int n = N;
+        int i = 0;
+        for (; i <= m - 4; i += 4)
+        {
+            Vector128<float> z0a = Vector128<float>.Zero, z0b = Vector128<float>.Zero;
+            Vector128<float> z1a = Vector128<float>.Zero, z1b = Vector128<float>.Zero;
+            Vector128<float> z2a = Vector128<float>.Zero, z2b = Vector128<float>.Zero;
+            Vector128<float> z3a = Vector128<float>.Zero, z3b = Vector128<float>.Zero;
+            int r0 = i * k, r1 = (i + 1) * k, r2 = (i + 2) * k, r3 = (i + 3) * k;
+            for (int p = 0; p < k; p++)
+            {
+                ref float bp = ref Unsafe.Add(ref pBase, p * panelStride);
+                Vector128<float> b0 = Vector128.LoadUnsafe(ref bp);
+                Vector128<float> b1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref bp, 4));
+                Vector128<float> a0 = Vector128.Create(Unsafe.Add(ref aBase, r0 + p));
+                z0a += a0 * b0; z0b += a0 * b1;
+                Vector128<float> a1 = Vector128.Create(Unsafe.Add(ref aBase, r1 + p));
+                z1a += a1 * b0; z1b += a1 * b1;
+                Vector128<float> a2 = Vector128.Create(Unsafe.Add(ref aBase, r2 + p));
+                z2a += a2 * b0; z2b += a2 * b1;
+                Vector128<float> a3 = Vector128.Create(Unsafe.Add(ref aBase, r3 + p));
+                z3a += a3 * b0; z3b += a3 * b1;
+            }
+            AddStore128Pair(ref yBase, i, j0, n, z0a, z0b);
+            AddStore128Pair(ref yBase, i + 1, j0, n, z1a, z1b);
+            AddStore128Pair(ref yBase, i + 2, j0, n, z2a, z2b);
+            AddStore128Pair(ref yBase, i + 3, j0, n, z3a, z3b);
+        }
+        for (; i < m; i++)
+        {
+            Vector128<float> z0a = Vector128<float>.Zero, z0b = Vector128<float>.Zero;
+            int r0 = i * k;
+            for (int p = 0; p < k; p++)
+            {
+                ref float bp = ref Unsafe.Add(ref pBase, p * panelStride);
+                Vector128<float> a0 = Vector128.Create(Unsafe.Add(ref aBase, r0 + p));
+                z0a += a0 * Vector128.LoadUnsafe(ref bp);
+                z0b += a0 * Vector128.LoadUnsafe(ref Unsafe.Add(ref bp, 4));
+            }
+            AddStore128Pair(ref yBase, i, j0, n, z0a, z0b);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static void AddStore128Pair(ref float yBase, int row, int j0, int n, Vector128<float> za, Vector128<float> zb)
+    {
+        ref float d0 = ref Unsafe.Add(ref yBase, row * n + j0);
+        (Vector128.LoadUnsafe(ref d0) + za).StoreUnsafe(ref d0);
+        ref float d1 = ref Unsafe.Add(ref d0, 4);
+        (Vector128.LoadUnsafe(ref d1) + zb).StoreUnsafe(ref d1);
     }
 
     void GemmPanelAvx2(ReadOnlySpan<float> a, int m, Span<float> y, int j0, float[] panel, bool fma, int panelStride, int width)
@@ -287,6 +617,21 @@ public sealed class QuantMatrix
                             Avx.Multiply(vf, sv).StoreUnsafe(ref col[c0 + p]);
                         }
                     }
+                    else if (Vector128.IsHardwareAccelerated && group >= 16)
+                    {
+                        Vector128<float> sv = Vector128.Create(scale);
+                        for (; p <= group - 16; p += 16)
+                        {
+                            Vector128<sbyte> vb = Vector128.LoadUnsafe(ref Unsafe.Add(ref code0, p));
+                            (Vector128<short> lo16, Vector128<short> hi16) = Vector128.Widen(vb);
+                            (Vector128<int> i0, Vector128<int> i1) = Vector128.Widen(lo16);
+                            (Vector128<int> i2, Vector128<int> i3) = Vector128.Widen(hi16);
+                            (Vector128.ConvertToSingle(i0) * sv).StoreUnsafe(ref col[c0 + p]);
+                            (Vector128.ConvertToSingle(i1) * sv).StoreUnsafe(ref col[c0 + p + 4]);
+                            (Vector128.ConvertToSingle(i2) * sv).StoreUnsafe(ref col[c0 + p + 8]);
+                            (Vector128.ConvertToSingle(i3) * sv).StoreUnsafe(ref col[c0 + p + 12]);
+                        }
+                    }
                     for (; p < group; p++)
                         col[c0 + p] = Unsafe.Add(ref code0, p) * scale;
                 }
@@ -384,7 +729,7 @@ public QuantMatrix PermuteColumns(Func<int, int> perm)
         for (int j = 0; j < N; j++)
             for (int p = 0; p < K; p++)
                 codes[j * K + p] = _codes[j * K + perm(p)];
-        return new QuantMatrix(N, K, Group, codes, (float[])_scales.Clone());
+        return new QuantMatrix(N, K, Group, codes, (float[])_scales.Clone(), _isInt4);
     }
 
     public QuantMatrix SelectRows(ReadOnlySpan<int> rows)
@@ -399,6 +744,6 @@ public QuantMatrix PermuteColumns(Func<int, int> perm)
             Array.Copy(_codes, src * K, codes, j * K, K);
             Array.Copy(_scales, src * ng, scales, j * ng, ng);
         }
-        return new QuantMatrix(n, K, Group, codes, scales);
+        return new QuantMatrix(n, K, Group, codes, scales, _isInt4);
     }
 }

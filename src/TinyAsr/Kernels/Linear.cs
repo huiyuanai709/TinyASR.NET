@@ -75,7 +75,7 @@ public sealed class Linear
     void EnsurePacked()
     {
         if (_w is null || _wPacked is not null) return;
-        int nr = Avx512F.IsSupported && N >= 16 ? 16 : Avx2.IsSupported && N >= 8 ? 8 : 0;
+        int nr = Avx512F.IsSupported && N >= 16 ? 16 : (Avx2.IsSupported || Vector128.IsHardwareAccelerated) && N >= 8 ? 8 : 0;
         if (nr == 0) return;
         int nTiles = (N + nr - 1) / nr;
         float[] packed = new float[nTiles * K * nr];
@@ -120,6 +120,11 @@ public static class Gemm
                 MultiplyPacked(a, bRows, c, m, k, n, NrAvx2, use512: false);
             return;
         }
+        if (Vector128.IsHardwareAccelerated && n >= 8 && k >= 4)
+        {
+            MultiplyPacked128(a, bRows, c, m, k, n);
+            return;
+        }
 
         MultiplyVectorFallback(a, bRows, c, m, k, n);
     }
@@ -143,6 +148,8 @@ public static class Gemm
                 KernelPacked512Off(a, c, packed, off, m, k, n, j0);
             else if (width == nr && Avx2.IsSupported && nr == NrAvx2)
                 KernelPacked256Off(a, c, packed, off, m, k, n, j0, nr, fma);
+            else if (width == nr && Vector128.IsHardwareAccelerated && nr == NrAvx2)
+                KernelPacked128Off(a, c, packed, off, m, k, n, j0, nr);
             else if (width >= NrAvx2 && Avx2.IsSupported)
             {
                 KernelPacked256Off(a, c, packed, off, m, k, n, j0, nr, fma);
@@ -312,6 +319,97 @@ public static class Gemm
             }
             for (int j = 0; j < width; j++) ci[j] += acc[j];
         }
+    }
+
+    static void MultiplyPacked128(ReadOnlySpan<float> a, ReadOnlySpan<float> bRows, Span<float> c, int m, int k, int n)
+    {
+        const int nr = NrAvx2;
+        float[] panel = ArrayPool<float>.Shared.Rent(k * nr);
+        try
+        {
+            for (int j0 = 0; j0 < n; j0 += nr)
+            {
+                int width = Math.Min(nr, n - j0);
+                for (int j = 0; j < width; j++)
+                {
+                    ReadOnlySpan<float> row = bRows.Slice((j0 + j) * k, k);
+                    for (int p = 0; p < k; p++)
+                        panel[p * nr + j] = row[p];
+                }
+                if (width < nr)
+                {
+                    for (int j = width; j < nr; j++)
+                        for (int p = 0; p < k; p++)
+                            panel[p * nr + j] = 0;
+                }
+                if (width == nr)
+                    KernelPacked128Off(a, c, panel, 0, m, k, n, j0, nr);
+                else
+                    KernelPackedScalarOff(a, c, panel, 0, m, k, n, j0, width, nr, 0);
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(panel);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    static void KernelPacked128Off(ReadOnlySpan<float> a, Span<float> c, float[] panel, int panelOff, int m, int k, int n, int j0, int panelStride)
+    {
+        ref float aBase = ref MemoryMarshal.GetReference(a);
+        ref float pBase = ref Unsafe.Add(ref panel[0], panelOff);
+        ref float cBase = ref MemoryMarshal.GetReference(c);
+        int i = 0;
+        for (; i <= m - 4; i += 4)
+        {
+            Vector128<float> z0a = Vector128<float>.Zero, z0b = Vector128<float>.Zero;
+            Vector128<float> z1a = Vector128<float>.Zero, z1b = Vector128<float>.Zero;
+            Vector128<float> z2a = Vector128<float>.Zero, z2b = Vector128<float>.Zero;
+            Vector128<float> z3a = Vector128<float>.Zero, z3b = Vector128<float>.Zero;
+            int r0 = i * k, r1 = (i + 1) * k, r2 = (i + 2) * k, r3 = (i + 3) * k;
+            for (int p = 0; p < k; p++)
+            {
+                ref float bp = ref Unsafe.Add(ref pBase, p * panelStride);
+                Vector128<float> b0 = Vector128.LoadUnsafe(ref bp);
+                Vector128<float> b1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref bp, 4));
+
+                Vector128<float> a0 = Vector128.Create(Unsafe.Add(ref aBase, r0 + p));
+                z0a += a0 * b0; z0b += a0 * b1;
+                Vector128<float> a1 = Vector128.Create(Unsafe.Add(ref aBase, r1 + p));
+                z1a += a1 * b0; z1b += a1 * b1;
+                Vector128<float> a2 = Vector128.Create(Unsafe.Add(ref aBase, r2 + p));
+                z2a += a2 * b0; z2b += a2 * b1;
+                Vector128<float> a3 = Vector128.Create(Unsafe.Add(ref aBase, r3 + p));
+                z3a += a3 * b0; z3b += a3 * b1;
+            }
+            AddStore128Pair(ref cBase, i, j0, n, z0a, z0b);
+            AddStore128Pair(ref cBase, i + 1, j0, n, z1a, z1b);
+            AddStore128Pair(ref cBase, i + 2, j0, n, z2a, z2b);
+            AddStore128Pair(ref cBase, i + 3, j0, n, z3a, z3b);
+        }
+        for (; i < m; i++)
+        {
+            Vector128<float> z0a = Vector128<float>.Zero, z0b = Vector128<float>.Zero;
+            int r0 = i * k;
+            for (int p = 0; p < k; p++)
+            {
+                ref float bp = ref Unsafe.Add(ref pBase, p * panelStride);
+                Vector128<float> a0 = Vector128.Create(Unsafe.Add(ref aBase, r0 + p));
+                z0a += a0 * Vector128.LoadUnsafe(ref bp);
+                z0b += a0 * Vector128.LoadUnsafe(ref Unsafe.Add(ref bp, 4));
+            }
+            AddStore128Pair(ref cBase, i, j0, n, z0a, z0b);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static void AddStore128Pair(ref float cBase, int row, int j0, int n, Vector128<float> za, Vector128<float> zb)
+    {
+        ref float d0 = ref Unsafe.Add(ref cBase, row * n + j0);
+        (Vector128.LoadUnsafe(ref d0) + za).StoreUnsafe(ref d0);
+        ref float d1 = ref Unsafe.Add(ref d0, 4);
+        (Vector128.LoadUnsafe(ref d1) + zb).StoreUnsafe(ref d1);
     }
 
     static void MultiplyVectorFallback(ReadOnlySpan<float> a, ReadOnlySpan<float> bRows, Span<float> c, int m, int k, int n)

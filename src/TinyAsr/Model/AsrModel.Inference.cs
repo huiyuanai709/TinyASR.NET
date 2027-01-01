@@ -447,6 +447,18 @@ public sealed partial class AsrModel
                 sum.StoreUnsafe(ref System.Runtime.CompilerServices.Unsafe.Add(ref hr, c));
             }
         }
+        else if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated && n >= 4)
+        {
+            ref float hr = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(h);
+            ref float er = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(ep);
+            ref float dr = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dec);
+            for (; c <= n - 4; c += 4)
+            {
+                var sum = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref System.Runtime.CompilerServices.Unsafe.Add(ref er, c))
+                    + System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref System.Runtime.CompilerServices.Unsafe.Add(ref dr, c));
+                sum.StoreUnsafe(ref System.Runtime.CompilerServices.Unsafe.Add(ref hr, c));
+            }
+        }
         for (; c < n; c++) h[c] = ep[c] + dec[c];
         SimdOps.TanhInPlace(h);
     }

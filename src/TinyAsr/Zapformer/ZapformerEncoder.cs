@@ -792,12 +792,39 @@ static class ZapTranspose
                         dst[c * rows + r + rr] = src[(r + rr) * cols + c];
             }
         }
+        else if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
+        {
+            for (; r <= rows - 4; r += 4)
+            {
+                int c = 0;
+                for (; c <= cols - 4; c += 4)
+                    Transpose4x4(src, dst, rows, cols, r, c);
+                for (; c < cols; c++)
+                    for (int rr = 0; rr < 4; rr++)
+                        dst[c * rows + r + rr] = src[(r + rr) * cols + c];
+            }
+        }
         for (; r < rows; r++)
         {
             ReadOnlySpan<float> row = src.Slice(r * cols, cols);
             for (int c = 0; c < cols; c++)
                 dst[c * rows + r] = row[c];
         }
+    }
+
+    static void Transpose4x4(ReadOnlySpan<float> src, Span<float> dst, int rows, int cols, int r0, int c0)
+    {
+        ref float s = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(src);
+        var v0 = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref s, (nuint)(r0 * cols + c0));
+        var v1 = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref s, (nuint)((r0 + 1) * cols + c0));
+        var v2 = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref s, (nuint)((r0 + 2) * cols + c0));
+        var v3 = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref s, (nuint)((r0 + 3) * cols + c0));
+
+        ref float d = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(dst);
+        System.Runtime.Intrinsics.Vector128.Create(v0.GetElement(0), v1.GetElement(0), v2.GetElement(0), v3.GetElement(0)).StoreUnsafe(ref d, (nuint)(c0 * rows + r0));
+        System.Runtime.Intrinsics.Vector128.Create(v0.GetElement(1), v1.GetElement(1), v2.GetElement(1), v3.GetElement(1)).StoreUnsafe(ref d, (nuint)((c0 + 1) * rows + r0));
+        System.Runtime.Intrinsics.Vector128.Create(v0.GetElement(2), v1.GetElement(2), v2.GetElement(2), v3.GetElement(2)).StoreUnsafe(ref d, (nuint)((c0 + 2) * rows + r0));
+        System.Runtime.Intrinsics.Vector128.Create(v0.GetElement(3), v1.GetElement(3), v2.GetElement(3), v3.GetElement(3)).StoreUnsafe(ref d, (nuint)((c0 + 3) * rows + r0));
     }
 
     static void Transpose8x8(ReadOnlySpan<float> src, Span<float> dst, int rows, int cols, int r0, int c0)

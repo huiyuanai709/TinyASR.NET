@@ -45,6 +45,9 @@ public sealed class LiveTranscriber
     bool _defaultOutput;        // something from the default session was shown
     int _nextDetectAt = DetectAfterSamples;
     Task<DetectionOutcome>? _detection;
+    static readonly object SharedCacheLock = new();
+    static LidModel? SharedLid;
+    static readonly Dictionary<string, AsrModel> SharedModels = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, AsrModel> _loaded = new();
     // Committed pieces of the current model, for tinypar paragraph formatting at finish.
     readonly List<IReadOnlyList<AsrWord>> _pieces = new();
@@ -66,17 +69,34 @@ public sealed class LiveTranscriber
     public string Prepare()
     {
         // Each file comes from a local models/ folder, the cache / ByteCache, or a download.
-        byte[] lidBytes = ModelStore.EnsureBytes(ModelAutoSelect.LidFile, DownloadProgress);
         byte[] vadBytes = ModelStore.EnsureBytes(ModelAutoSelect.VadFile, DownloadProgress);
-        byte[] defaultBytes = ModelStore.EnsureBytes(DefaultModelFile, DownloadProgress);
         _modelsDir = OperatingSystem.IsBrowser()
             ? ModelStore.CacheDirectory
             : (ModelStore.FindExisting(ModelAutoSelect.LidFile) is string lidPath
                 ? Path.GetDirectoryName(lidPath)!
                 : ModelStore.CacheDirectory);
-        _lid = LidModel.LoadGzip(lidBytes);
+        LidModel? cachedLid;
+        AsrModel? cachedDefault;
+        lock (SharedCacheLock)
+        {
+            cachedLid = SharedLid;
+            SharedModels.TryGetValue(DefaultModelFile, out cachedDefault);
+        }
+        if (cachedLid is null)
+        {
+            byte[] lidBytes = ModelStore.EnsureBytes(ModelAutoSelect.LidFile, DownloadProgress);
+            cachedLid = LidModel.LoadGzip(lidBytes);
+            lock (SharedCacheLock) SharedLid = cachedLid;
+        }
+        if (cachedDefault is null)
+        {
+            byte[] defaultBytes = ModelStore.EnsureBytes(DefaultModelFile, DownloadProgress);
+            cachedDefault = AsrModel.LoadGzip(defaultBytes);
+            lock (SharedCacheLock) SharedModels[DefaultModelFile] = cachedDefault;
+        }
+        _lid = cachedLid;
         _vad = SileroVad.LoadGzip(vadBytes);
-        _model = AsrModel.LoadGzip(defaultBytes);
+        _model = cachedDefault;
         _modelFile = DefaultModelFile;
         _lang = DefaultLanguage;
         _session = new AsrSession(_model, _vad, _lang, _beam);
@@ -197,15 +217,18 @@ public sealed class LiveTranscriber
             }
             if (choice.ModelFile == currentFile)
                 return new DetectionOutcome(choice, null, null, null);
-            AsrModel model;
-            lock (_loaded) _loaded.TryGetValue(choice.ModelFile, out model!);
+            AsrModel? model;
+            lock (_loaded) _loaded.TryGetValue(choice.ModelFile, out model);
+            if (model is null)
+                lock (SharedCacheLock) SharedModels.TryGetValue(choice.ModelFile, out model);
             if (model is null)
             {
                 byte[] modelBytes = ModelStore.EnsureBytes(choice.ModelFile, DownloadProgress);
                 choice = choice with { ResolvedModelPath = choice.ModelFile };
                 model = AsrModel.LoadGzip(modelBytes);
-                lock (_loaded) _loaded[choice.ModelFile] = model;
+                lock (SharedCacheLock) SharedModels[choice.ModelFile] = model;
             }
+            lock (_loaded) _loaded[choice.ModelFile] = model;
             // Keep using the already-loaded VAD when possible; reload from bytes if needed.
             SileroVad vad = _vad ?? SileroVad.LoadGzip(ModelStore.EnsureBytes(ModelAutoSelect.VadFile, DownloadProgress));
             return new DetectionOutcome(choice, null, model, vad);
