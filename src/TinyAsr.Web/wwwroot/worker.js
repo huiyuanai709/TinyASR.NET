@@ -301,8 +301,8 @@ async function ensurePrepared() {
   // Download the startup models in parallel; progress for each file is reported as it streams.
   await Promise.all(['tinylid.bin.gz', 'silero_vad.onnx.gz', 'zh.tzf.gz'].map(f => asyncFetchModel(f)));
   api.Prepare();
-  // .NET now owns the zh weights; keep tinylid/vad in mem for sync EnsureBytes, drop the large ASR bytes.
-  dropAsrMemCache();
+  // Keep the startup zh model bytes for the common first transcription; other .tzf stay on IDB only.
+  dropAsrMemCache('zh.tzf.gz');
 }
 
 async function prefetchForLanguage(language) {
@@ -433,7 +433,7 @@ self.addEventListener('message', async (e) => {
       case 'start': {
         await prefetchForLanguage(currentLanguage);
         const result = api.StartMicSession();
-        dropAsrMemCache();
+        dropAsrMemCache(LANG_MODEL_FILES[currentLanguage] || 'zh.tzf.gz');
         reply(requestId, { result });
         break;
       }
@@ -450,7 +450,7 @@ self.addEventListener('message', async (e) => {
       case 'stop': {
         const result = api.Finish();
         await inflateCompressedCacheEntries();
-        dropAsrMemCache();
+        dropAsrMemCache(LANG_MODEL_FILES[currentLanguage] || null);
         reply(requestId, { result });
         break;
       }
@@ -461,8 +461,14 @@ self.addEventListener('message', async (e) => {
         await prefetchForLanguage(currentLanguage);
         const result = api.TranscribeWav(bytes);
         await inflateCompressedCacheEntries();
-        // Persist any newly downloaded models, then drop large ASR blobs from RAM.
-        dropAsrMemCache();
+        // Drop other languages' decompressed ASR bytes; keep the model just used so the
+        // next transcription of the same language does not reload ~40 MB from IndexedDB.
+        let keep = LANG_MODEL_FILES[currentLanguage] || null;
+        try {
+          const parsed = typeof result === 'string' ? JSON.parse(result) : result;
+          if (parsed && parsed.model) keep = parsed.model;
+        } catch {}
+        dropAsrMemCache(keep);
         reply(requestId, { result });
         break;
       }
