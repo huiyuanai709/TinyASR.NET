@@ -155,6 +155,21 @@ public sealed class QuantMatrix
         return new QuantMatrix(rows, cols, group, codes, sc, isInt4: bits == 4);
     }
 
+    public QuantMatrix SelectRows(ReadOnlySpan<uint> rowIds)
+    {
+        int newN = rowIds.Length;
+        int ng = K / Group;
+        sbyte[] codes = new sbyte[newN * K];
+        float[] scales = new float[newN * ng];
+        for (int j = 0; j < newN; j++)
+        {
+            int id = (int)rowIds[j];
+            Array.Copy(_codes, id * K, codes, j * K, K);
+            Array.Copy(_scales, id * ng, scales, j * ng, ng);
+        }
+        return new QuantMatrix(newN, K, Group, codes, scales, _isInt4);
+    }
+
     public float[] Materialize()
     {
         float[] w = new float[N * K];

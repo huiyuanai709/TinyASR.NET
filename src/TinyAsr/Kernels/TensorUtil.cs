@@ -84,18 +84,106 @@ public static class TensorUtil
         return t;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Add(Span<float> x, ReadOnlySpan<float> y)
     {
-        for (int i = 0; i < x.Length; i++) x[i] += y[i];
+        int n = x.Length;
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated && n >= 8)
+        {
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            ref float yr = ref MemoryMarshal.GetReference(y);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float xd = ref Unsafe.Add(ref xr, i);
+                (Vector256.LoadUnsafe(ref xd) + Vector256.LoadUnsafe(ref Unsafe.Add(ref yr, i))).StoreUnsafe(ref xd);
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated && n >= 4)
+        {
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            ref float yr = ref MemoryMarshal.GetReference(y);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float x0 = ref Unsafe.Add(ref xr, i);
+                (Vector128.LoadUnsafe(ref x0) + Vector128.LoadUnsafe(ref Unsafe.Add(ref yr, i))).StoreUnsafe(ref x0);
+                ref float x1 = ref Unsafe.Add(ref xr, i + 4);
+                (Vector128.LoadUnsafe(ref x1) + Vector128.LoadUnsafe(ref Unsafe.Add(ref yr, i + 4))).StoreUnsafe(ref x1);
+            }
+            for (; i <= n - 4; i += 4)
+            {
+                ref float xd = ref Unsafe.Add(ref xr, i);
+                (Vector128.LoadUnsafe(ref xd) + Vector128.LoadUnsafe(ref Unsafe.Add(ref yr, i))).StoreUnsafe(ref xd);
+            }
+        }
+        for (; i < n; i++) x[i] += y[i];
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Bypass(ReadOnlySpan<float> orig, Span<float> x, ReadOnlySpan<float> scale)
     {
         int d = scale.Length;
-        for (int i = 0; i < x.Length; i++)
+        if (d == 0) return;
+        int rows = x.Length / d;
+        ref float or0 = ref MemoryMarshal.GetReference(orig);
+        ref float xr0 = ref MemoryMarshal.GetReference(x);
+        ref float sr = ref MemoryMarshal.GetReference(scale);
+        if (Vector256.IsHardwareAccelerated && d >= 8)
         {
-            float o = orig[i];
-            x[i] = o + (x[i] - o) * scale[i % d];
+            for (int r = 0; r < rows; r++)
+            {
+                int off = r * d;
+                ref float or = ref Unsafe.Add(ref or0, off);
+                ref float xr = ref Unsafe.Add(ref xr0, off);
+                int c = 0;
+                for (; c <= d - 8; c += 8)
+                {
+                    var vo = Vector256.LoadUnsafe(ref Unsafe.Add(ref or, c));
+                    ref float xd = ref Unsafe.Add(ref xr, c);
+                    var vx = Vector256.LoadUnsafe(ref xd);
+                    var vs = Vector256.LoadUnsafe(ref Unsafe.Add(ref sr, c));
+                    (vo + (vx - vo) * vs).StoreUnsafe(ref xd);
+                }
+                for (; c < d; c++)
+                {
+                    float o = Unsafe.Add(ref or, c);
+                    Unsafe.Add(ref xr, c) = o + (Unsafe.Add(ref xr, c) - o) * Unsafe.Add(ref sr, c);
+                }
+            }
+            return;
+        }
+        if (Vector128.IsHardwareAccelerated && d >= 4)
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                int off = r * d;
+                ref float or = ref Unsafe.Add(ref or0, off);
+                ref float xr = ref Unsafe.Add(ref xr0, off);
+                int c = 0;
+                for (; c <= d - 4; c += 4)
+                {
+                    var vo = Vector128.LoadUnsafe(ref Unsafe.Add(ref or, c));
+                    ref float xd = ref Unsafe.Add(ref xr, c);
+                    var vx = Vector128.LoadUnsafe(ref xd);
+                    var vs = Vector128.LoadUnsafe(ref Unsafe.Add(ref sr, c));
+                    (vo + (vx - vo) * vs).StoreUnsafe(ref xd);
+                }
+                for (; c < d; c++)
+                {
+                    float o = Unsafe.Add(ref or, c);
+                    Unsafe.Add(ref xr, c) = o + (Unsafe.Add(ref xr, c) - o) * Unsafe.Add(ref sr, c);
+                }
+            }
+            return;
+        }
+        for (int r = 0; r < rows; r++)
+        {
+            int off = r * d;
+            for (int c = 0; c < d; c++)
+            {
+                float o = orig[off + c];
+                x[off + c] = o + (x[off + c] - o) * scale[c];
+            }
         }
     }
 
@@ -166,6 +254,18 @@ public sealed class BiasNorm
                 acc = System.Runtime.Intrinsics.Vector256.Add(acc, System.Runtime.Intrinsics.Vector256.Multiply(hi, hi));
             }
             sum = System.Runtime.Intrinsics.Vector256.Sum(acc);
+        }
+        else if (Vector128.IsHardwareAccelerated && dim >= 4)
+        {
+            var acc = Vector128<float>.Zero;
+            ref float rr = ref MemoryMarshal.GetReference(row);
+            ref float br = ref MemoryMarshal.GetReference(bias);
+            for (; c <= dim - 4; c += 4)
+            {
+                var diff = Vector128.LoadUnsafe(ref Unsafe.Add(ref rr, c)) - Vector128.LoadUnsafe(ref Unsafe.Add(ref br, c));
+                acc += diff * diff;
+            }
+            sum = Vector128.Sum(acc);
         }
         for (; c < dim; c++)
         {

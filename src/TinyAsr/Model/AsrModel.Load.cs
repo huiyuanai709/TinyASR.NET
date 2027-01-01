@@ -129,7 +129,8 @@ public sealed partial class AsrModel
         int size = w.C("lang_size", 0, 1 << 16);
         Linear jEnc = TensorUtil.Linear(w, "joiner.encoder_proj", true, null, encDim);
         int jdim = jEnc.N;
-        float[] jw = w.Take("joiner.output_linear.weight", out int[] jd);
+        QuantMatrix? jq = w.TryTakeQuant("joiner.output_linear.weight", out QuantMatrix qj, out int[] jd) ? qj : null;
+        float[]? jw = jq is null ? w.Take("joiner.output_linear.weight", out jd) : null;
         float[] jb = w.Vec("joiner.output_linear.bias", jd[0]);
         bool firstAll = !w.Config.TryGetValue("first_block_all", out int fb) || fb != 0;
         var joinerOut = new List<(Linear, uint[])>();
@@ -150,15 +151,20 @@ public sealed partial class AsrModel
             {
                 ids.RemoveAll(i => i < w.Pieces.Count && w.Pieces[(int)i].Any(theirs.Contains));
             }
-            float[] rows = new float[ids.Count * jdim];
-            float[] bias = new float[ids.Count];
-            for (int j = 0; j < ids.Count; j++)
+            uint[] idArr = ids.ToArray();
+            float[] bias = new float[idArr.Length];
+            for (int j = 0; j < idArr.Length; j++) bias[j] = jb[(int)idArr[j]];
+            if (jq is not null)
             {
-                int id = (int)ids[j];
-                Array.Copy(jw, id * jdim, rows, j * jdim, jdim);
-                bias[j] = jb[id];
+                joinerOut.Add((new Linear(jq.SelectRows(idArr), bias), idArr));
             }
-            joinerOut.Add((new Linear(rows, ids.Count, jdim, bias), ids.ToArray()));
+            else
+            {
+                float[] rows = new float[idArr.Length * jdim];
+                for (int j = 0; j < idArr.Length; j++)
+                    Array.Copy(jw!, (int)idArr[j] * jdim, rows, j * jdim, jdim);
+                joinerOut.Add((new Linear(rows, idArr.Length, jdim, bias), idArr));
+            }
         }
         Linear jDec = TensorUtil.Linear(w, "joiner.decoder_proj", true, jdim, decDim);
         Linear? dur = w.Has("joiner.duration_linear.weight")

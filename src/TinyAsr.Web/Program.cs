@@ -87,16 +87,8 @@ partial class TinyAsrApi
             ModelStore.BrowserDownloader ??= BrowserFetch.Download;
             float[] audio = WavReader.ReadMono16k(wavBytes);
             var live = new LiveTranscriber { DownloadProgress = ReportDownload };
-            live.Prepare();
             Doc.StartRecording();
-            const int chunk = 1600;
-            var events = new List<LiveEvent>();
-            for (int i = 0; i < audio.Length; i += chunk)
-            {
-                int n = Math.Min(chunk, audio.Length - i);
-                events.AddRange(live.Push(audio.AsSpan(i, n)));
-            }
-            events.AddRange(live.Finish());
+            List<LiveEvent> events = live.TranscribeFile(audio);
             Doc.KeepUncommittedPartial();
             foreach (LiveEvent e in events) Handle(e);
             AutoModelChoice? choice = live.Choice;

@@ -47,6 +47,7 @@ public sealed class LiveTranscriber
     Task<DetectionOutcome>? _detection;
     static readonly object SharedCacheLock = new();
     static LidModel? SharedLid;
+    static SileroVad? SharedVad;
     static readonly Dictionary<string, AsrModel> SharedModels = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, AsrModel> _loaded = new();
     // Committed pieces of the current model, for tinypar paragraph formatting at finish.
@@ -69,18 +70,25 @@ public sealed class LiveTranscriber
     public string Prepare()
     {
         // Each file comes from a local models/ folder, the cache / ByteCache, or a download.
-        byte[] vadBytes = ModelStore.EnsureBytes(ModelAutoSelect.VadFile, DownloadProgress);
         _modelsDir = OperatingSystem.IsBrowser()
             ? ModelStore.CacheDirectory
             : (ModelStore.FindExisting(ModelAutoSelect.LidFile) is string lidPath
                 ? Path.GetDirectoryName(lidPath)!
                 : ModelStore.CacheDirectory);
         LidModel? cachedLid;
+        SileroVad? cachedVad;
         AsrModel? cachedDefault;
         lock (SharedCacheLock)
         {
             cachedLid = SharedLid;
+            cachedVad = SharedVad;
             SharedModels.TryGetValue(DefaultModelFile, out cachedDefault);
+        }
+        if (cachedVad is null)
+        {
+            byte[] vadBytes = ModelStore.EnsureBytes(ModelAutoSelect.VadFile, DownloadProgress);
+            cachedVad = SileroVad.LoadGzip(vadBytes);
+            lock (SharedCacheLock) SharedVad = cachedVad;
         }
         if (cachedLid is null)
         {
@@ -95,7 +103,7 @@ public sealed class LiveTranscriber
             lock (SharedCacheLock) SharedModels[DefaultModelFile] = cachedDefault;
         }
         _lid = cachedLid;
-        _vad = SileroVad.LoadGzip(vadBytes);
+        _vad = cachedVad;
         _model = cachedDefault;
         _modelFile = DefaultModelFile;
         _lang = DefaultLanguage;
@@ -124,6 +132,152 @@ public sealed class LiveTranscriber
             }, TaskCreationOptions.LongRunning);
         }
         return _modelsDir;
+    }
+
+
+    /// <summary>
+    /// Full-context file transcription for a finished recording (16 kHz mono):
+    /// detects the language once with tinylid, loads or reuses the matching ASR model,
+    /// and decodes directly without streaming overhead or redundant re-decodes.
+    /// Recordings longer than 20 s are segmented at VAD silence/pause boundaries.
+    /// </summary>
+    public List<LiveEvent> TranscribeFile(float[] audio)
+    {
+        var output = new List<LiveEvent>();
+        _finished = true;
+        _settled = true;
+        if (audio.Length == 0) return output;
+
+        string dir = OperatingSystem.IsBrowser()
+            ? ModelStore.CacheDirectory
+            : (ModelStore.FindExisting(ModelAutoSelect.LidFile) is string lidPath
+                ? Path.GetDirectoryName(lidPath)!
+                : ModelStore.CacheDirectory);
+        _modelsDir = dir;
+
+        LidModel? lid;
+        lock (SharedCacheLock) lid = SharedLid;
+        if (lid is null)
+        {
+            byte[] lidBytes = ModelStore.EnsureBytes(ModelAutoSelect.LidFile, DownloadProgress);
+            lid = LidModel.LoadGzip(lidBytes);
+            lock (SharedCacheLock) SharedLid = lid;
+        }
+        _lid = lid;
+
+        AutoModelChoice? choice = null;
+        string? err = null;
+        try
+        {
+            choice = ModelAutoSelect.Detect(lid, audio, dir);
+        }
+        catch (AutoModelException ex)
+        {
+            choice = BestEffort(lid, audio, dir);
+            if (choice is null) err = ex.Message;
+        }
+
+        string modelFile;
+        string langCode;
+        if (choice is not null)
+        {
+            Choice = choice;
+            DetectionError = null;
+            modelFile = choice.ModelFile;
+            langCode = choice.LanguageCode;
+            output.Add(new LiveEvent(LiveEventKind.Detected,
+                $"{choice.DetectedLanguage} ({choice.Confidence:F2}) -> {choice.ModelFile}, lang={langCode}", choice));
+        }
+        else
+        {
+            DetectionError = err;
+            modelFile = DefaultModelFile;
+            langCode = DefaultLanguage;
+            if (err is not null)
+                output.Add(new LiveEvent(LiveEventKind.DetectionFailed, err));
+        }
+
+        AsrModel? model;
+        lock (SharedCacheLock) SharedModels.TryGetValue(modelFile, out model);
+        if (model is null)
+        {
+            byte[] modelBytes = ModelStore.EnsureBytes(modelFile, DownloadProgress);
+            model = AsrModel.LoadGzip(modelBytes);
+            lock (SharedCacheLock) SharedModels[modelFile] = model;
+        }
+        _model = model;
+        _modelFile = modelFile;
+        _lang = langCode;
+        bool chars = model.Languages[model.ResolveLang(langCode)].Units == "char";
+
+        const int maxSeg = 20 * Sr;
+        if (audio.Length <= maxSeg)
+        {
+            string text = model.Transcribe(audio, langCode, _beam);
+            if (text.Length > 0)
+                output.Add(new LiveEvent(LiveEventKind.Commit, text, CharUnits: chars));
+            return output;
+        }
+
+        // Long recording (> 20 s): segment at VAD silence/pause boundaries (<= 20 s per chunk).
+        SileroVad? vad;
+        lock (SharedCacheLock) vad = SharedVad;
+        if (vad is null)
+        {
+            byte[] vadBytes = ModelStore.EnsureBytes(ModelAutoSelect.VadFile, DownloadProgress);
+            vad = SileroVad.LoadGzip(vadBytes);
+            lock (SharedCacheLock) SharedVad = vad;
+        }
+        var vst = new VadState();
+        int nChunks = audio.Length / SileroVad.Chunk;
+        bool[] voiced = new bool[nChunks];
+        bool vOn = false;
+        for (int c = 0; c < nChunks; c++)
+        {
+            float p = vad.Forward(vst, audio.AsSpan(c * SileroVad.Chunk, SileroVad.Chunk));
+            vOn = p > 0.5f || (vOn && p > 0.35f);
+            voiced[c] = vOn;
+        }
+
+        int pos = 0;
+        const int minSeg = 12 * Sr;
+        while (pos < audio.Length)
+        {
+            int end = Math.Min(audio.Length, pos + maxSeg);
+            if (end < audio.Length)
+            {
+                // Find the longest silence run within [pos + minSeg, end] and cut at its midpoint.
+                int cLo = (pos + minSeg) / SileroVad.Chunk;
+                int cHi = Math.Min(nChunks, end / SileroVad.Chunk);
+                int bestMid = -1, bestLen = 0, runStart = -1;
+                for (int c = cLo; c < cHi; c++)
+                {
+                    if (!voiced[c])
+                    {
+                        if (runStart < 0) runStart = c;
+                        int len = c - runStart + 1;
+                        if (len > bestLen)
+                        {
+                            bestLen = len;
+                            bestMid = (runStart + c + 1) / 2;
+                        }
+                    }
+                    else
+                    {
+                        runStart = -1;
+                    }
+                }
+                if (bestMid > 0)
+                    end = bestMid * SileroVad.Chunk;
+            }
+            float[] seg = new float[end - pos];
+            Array.Copy(audio, pos, seg, 0, seg.Length);
+            string text = model.Transcribe(seg, langCode, _beam);
+            if (text.Length > 0)
+                output.Add(new LiveEvent(LiveEventKind.Commit, text, CharUnits: chars));
+            pos = end;
+        }
+        return output;
     }
 
     public List<LiveEvent> Push(ReadOnlySpan<float> samples)
