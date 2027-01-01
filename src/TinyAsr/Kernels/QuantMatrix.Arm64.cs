@@ -94,9 +94,10 @@ public sealed partial class QuantMatrix
             {
                 ref sbyte wRef = ref _codes[0];
                 ref float swRef = ref _scales[0];
+                int codeBase = _codesRowBase;
                 for (; j0 < n; j0++)
                 {
-                    int wOff = j0 * k;
+                    int wOff = (j0 - codeBase) * k;
                     int sOff = j0 * ng;
                     for (int i = 0; i < m; i++)
                     {

@@ -140,6 +140,14 @@ async function startWorker() {
   await readyPromise;
   ready = true;
   window.__tinyAsrWorker = worker;
+  // Test / automation hook: same surface as the worker's TinyAsrApi exports.
+  window.__tinyAsrApi = {
+    SetLanguage: (language) => callWorker('language', { language }),
+    TranscribeWav: async (bytes) => {
+      const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+      return callWorker('file', { wav: copy.buffer }, [copy.buffer]);
+    },
+  };
 }
 
 // Official-style AudioWorklet: capture at device rate, resample to 16 kHz, emit 40 ms (640 sample) chunks.

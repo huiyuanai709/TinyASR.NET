@@ -53,7 +53,6 @@ public sealed class LiveTranscriber
     // Committed pieces of the current model, for tinypar paragraph formatting at finish.
     readonly List<IReadOnlyList<AsrWord>> _pieces = new();
     TinyAsr.Par.TinyPar? _para;
-    Task? _preload;
     bool _prepared;
 
     public AutoModelChoice? Choice { get; private set; }
@@ -141,28 +140,11 @@ public sealed class LiveTranscriber
         }
         _session = new AsrSession(_model, _vad, _lang, _beam);
         _loaded[_modelFile] = _model;
-        // Load other language models that are already present in the background so a language switch does not wait for a model load.
-        // Models that are not present are not downloaded here; they are downloaded only if the detected language needs them.
-        // Browser WASM has no real thread pool for this; models are loaded on demand when the language switches.
-        if (!OperatingSystem.IsBrowser())
-        {
-            _preload = Task.Factory.StartNew(() =>
-            {
-                try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; } catch (Exception) { }
-                foreach (string file in ModelAutoSelect.BundledFiles)
-                {
-                    if (!file.EndsWith(".tzf.gz", StringComparison.OrdinalIgnoreCase) || file == DefaultModelFile) continue;
-                    string? path = ModelStore.FindExisting(file);
-                    if (path is null) continue;
-                    try
-                    {
-                        AsrModel m = AsrModel.Load(path);
-                        lock (_loaded) _loaded[file] = m;
-                    }
-                    catch (Exception) { }
-                }
-            }, TaskCreationOptions.LongRunning);
-        }
+        // Other language models are loaded on demand when that language is actually needed.
+        // Desktop and browser both rely on the decompressed-model cache / IndexedDB so a
+        // later switch does not pay for gzip decompression again.
+        if (_settled)
+            RetainOnlyCurrentModel();
         return _modelsDir;
     }
 
@@ -248,6 +230,7 @@ public sealed class LiveTranscriber
         _model = model;
         _modelFile = modelFile;
         _lang = langCode;
+        RetainOnlyCurrentModel();
         bool chars = model.Languages[model.ResolveLang(langCode)].Units == "char";
 
         const int maxSeg = 20 * Sr;
@@ -487,6 +470,7 @@ public sealed class LiveTranscriber
             Collect(_session!.Push(_audio.ToArray()), output);
         _audio.Clear();
         _defaultOutput = false;
+        RetainOnlyCurrentModel();
     }
 
     void Collect(List<AsrEvent> events, List<LiveEvent> output)
@@ -538,6 +522,69 @@ public sealed class LiveTranscriber
         {
             // Paragraph formatting is optional; keep the joined text if tinypar cannot be loaded.
         }
+    }
+
+
+    /// <summary>
+    /// Drops ASR models that are not the one currently in use from both the instance
+    /// cache and the process-wide <see cref="SharedModels"/> table. The active model,
+    /// VAD, tinylid and tinypar are kept. Reloading a previously used language reads
+    /// decompressed bytes from the desktop cache or the browser IndexedDB path.
+    /// </summary>
+    public void RetainOnlyCurrentModel()
+    {
+        string current = _modelFile;
+        if (string.IsNullOrEmpty(current)) return;
+
+        lock (_loaded)
+        {
+            if (_loaded.Count > 1 || (_loaded.Count == 1 && !_loaded.ContainsKey(current)))
+            {
+                List<string>? drop = null;
+                foreach (string key in _loaded.Keys)
+                {
+                    if (string.Equals(key, current, StringComparison.OrdinalIgnoreCase)) continue;
+                    drop ??= new List<string>();
+                    drop.Add(key);
+                }
+                if (drop is not null)
+                    foreach (string key in drop) _loaded.Remove(key);
+            }
+            _loaded[current] = _model!;
+        }
+
+        lock (SharedCacheLock)
+        {
+            List<string>? drop = null;
+            foreach (string key in SharedModels.Keys)
+            {
+                if (string.Equals(key, current, StringComparison.OrdinalIgnoreCase)) continue;
+                drop ??= new List<string>();
+                drop.Add(key);
+            }
+            if (drop is not null)
+                foreach (string key in drop) SharedModels.Remove(key);
+            if (_model is not null)
+                SharedModels[current] = _model;
+        }
+    }
+
+    /// <summary>Test helper: number of ASR models retained on this instance.</summary>
+    public int LoadedModelCount
+    {
+        get { lock (_loaded) return _loaded.Count; }
+    }
+
+    /// <summary>Test helper: number of ASR models in the process-wide shared cache.</summary>
+    public static int SharedModelCount
+    {
+        get { lock (SharedCacheLock) return SharedModels.Count; }
+    }
+
+    /// <summary>Test helper: clears the process-wide ASR model cache.</summary>
+    public static void ClearSharedModelsForTests()
+    {
+        lock (SharedCacheLock) SharedModels.Clear();
     }
 
     static bool HasSpeech(List<float> audio)

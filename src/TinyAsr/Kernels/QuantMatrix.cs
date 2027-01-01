@@ -11,7 +11,9 @@ namespace TinyAsr.Kernels;
 
 /// <summary>
 /// Row-major integer weights (n x k) with one scale per group of columns.
-/// Int4 codes are expanded to int8 in -8..7 at load. GEMM dequantizes a panel of
+/// Int4 codes are expanded to int8 in -8..7 while packing SIMD panels, then the expanded
+/// copy is trimmed away (panels keep the packed layout; at most 3 tail rows remain).
+/// GEMM dequantizes a panel of
 /// outputs once per Apply and reuses it across input rows (Magika / SimdPaddleOCR style),
 /// with AVX2/FMA (and AVX-512 when available) broadcast-FMA microkernels.
 /// </summary>
@@ -23,11 +25,15 @@ public sealed partial class QuantMatrix
     public int N { get; }
     public int K { get; }
     public int Group { get; }
-    readonly sbyte[] _codes;
+    // Expanded int8 codes. When panel packing succeeds this holds only the tail rows
+    // (N % 4), starting at row _codesRowBase; packed panels cover the rest.
+    sbyte[] _codes;
     readonly float[] _scales;
     readonly bool _isInt4;
     readonly sbyte[]? _wasmPackedCodes;
     readonly float[]? _packedScales;
+    // First row stored in _codes when the leading rows live only in packed panels.
+    int _codesRowBase;
 
     public QuantMatrix(int n, int k, int group, sbyte[] codes, float[] scales)
         : this(n, k, group, codes, scales, isInt4: false) { }
@@ -44,6 +50,7 @@ public sealed partial class QuantMatrix
         _codes = codes;
         _scales = scales;
         _isInt4 = isInt4;
+        _codesRowBase = 0;
         if (Avx2.IsSupported && (group & 31) == 0 && n >= 4)
         {
             if (isInt4 && group <= 256)
@@ -54,6 +61,92 @@ public sealed partial class QuantMatrix
         else if ((PackedSimd.IsSupported || AdvSimd.Arm64.IsSupported) && (group & 15) == 0 && n >= 4)
         {
             PackWasmPanels(n, k, group, codes, scales, out _wasmPackedCodes, out _packedScales);
+        }
+        TrimExpandedCodesAfterPack();
+    }
+
+    /// <summary>
+    /// Drops the expanded weight copy for rows already covered by SIMD panels.
+    /// Tail rows (at most 3) stay in <see cref="_codes"/> for the scalar remainder path.
+    /// </summary>
+    void TrimExpandedCodesAfterPack()
+    {
+        bool packed = _avx2PackedU4 is not null || _avx2PackedCodes is not null || _wasmPackedCodes is not null;
+        if (!packed) return;
+        int packedRows = (N >> 2) << 2;
+        if (packedRows <= 0) return;
+        if (packedRows >= N)
+        {
+            _codes = [];
+            _codesRowBase = N;
+            return;
+        }
+        int tailRows = N - packedRows;
+        sbyte[] tail = new sbyte[tailRows * K];
+        Array.Copy(_codes, packedRows * K, tail, 0, tail.Length);
+        _codes = tail;
+        _codesRowBase = packedRows;
+    }
+
+    bool HasFullExpandedCodes => _codesRowBase == 0 && _codes.Length >= N * K;
+
+    sbyte[] GetFullCodes()
+    {
+        if (HasFullExpandedCodes) return _codes;
+        sbyte[] full = new sbyte[N * K];
+        int packedRows = _codesRowBase;
+        if (packedRows > 0)
+            UnpackPackedRows(full.AsSpan(0, packedRows * K), packedRows);
+        if (packedRows < N && _codes.Length > 0)
+            Array.Copy(_codes, 0, full, packedRows * K, (N - packedRows) * K);
+        return full;
+    }
+
+    void UnpackPackedRows(Span<sbyte> dest, int packedRows)
+    {
+        int nPanels = packedRows >> 2;
+        int k = K;
+        if (_avx2PackedU4 is not null)
+        {
+            ref byte src = ref _avx2PackedU4[0];
+            for (int t = 0; t < nPanels; t++)
+            {
+                int j0 = t << 2;
+                int srcOff = t * k * 4;
+                for (int p = 0; p < k; p += 32)
+                {
+                    for (int r = 0; r < 4; r++)
+                    {
+                        int dstRow = (j0 + r) * k + p;
+                        int so = srcOff + r * 32;
+                        for (int i = 0; i < 32; i++)
+                            dest[dstRow + i] = (sbyte)(Unsafe.Add(ref src, so + i) - 8);
+                    }
+                    srcOff += 128;
+                }
+            }
+            return;
+        }
+        sbyte[]? packed = _avx2PackedCodes ?? _wasmPackedCodes;
+        if (packed is null) return;
+        ref sbyte srcW = ref packed[0];
+        int stride = _avx2PackedCodes is not null ? 32 : 16;
+        int panelBytes = stride * 4;
+        for (int t = 0; t < nPanels; t++)
+        {
+            int j0 = t << 2;
+            int srcOff = t * k * 4;
+            for (int p = 0; p < k; p += stride)
+            {
+                for (int r = 0; r < 4; r++)
+                {
+                    int dstRow = (j0 + r) * k + p;
+                    int so = srcOff + r * stride;
+                    for (int i = 0; i < stride; i++)
+                        dest[dstRow + i] = Unsafe.Add(ref srcW, so + i);
+                }
+                srcOff += panelBytes;
+            }
         }
     }
 
@@ -167,12 +260,13 @@ public sealed partial class QuantMatrix
     {
         int newN = rowIds.Length;
         int ng = K / Group;
+        sbyte[] full = GetFullCodes();
         sbyte[] codes = new sbyte[newN * K];
         float[] scales = new float[newN * ng];
         for (int j = 0; j < newN; j++)
         {
             int id = (int)rowIds[j];
-            Array.Copy(_codes, id * K, codes, j * K, K);
+            Array.Copy(full, id * K, codes, j * K, K);
             Array.Copy(_scales, id * ng, scales, j * ng, ng);
         }
         return new QuantMatrix(newN, K, Group, codes, scales, _isInt4);
@@ -182,9 +276,10 @@ public sealed partial class QuantMatrix
     {
         float[] w = new float[N * K];
         int ng = K / Group;
+        sbyte[] codes = GetFullCodes();
         for (int j = 0; j < N; j++)
             for (int c = 0; c < K; c++)
-                w[j * K + c] = _codes[j * K + c] * _scales[j * ng + c / Group];
+                w[j * K + c] = codes[j * K + c] * _scales[j * ng + c / Group];
         return w;
     }
 
@@ -345,9 +440,10 @@ public sealed partial class QuantMatrix
             {
                 ref sbyte wRef = ref _codes[0];
                 ref float swRef = ref _scales[0];
+                int codeBase = _codesRowBase;
                 for (; j0 < n; j0++)
                 {
-                    int wOff = j0 * k;
+                    int wOff = (j0 - codeBase) * k;
                     int sOff = j0 * ng;
                     for (int i = 0; i < m; i++)
                     {
@@ -1126,6 +1222,7 @@ public sealed partial class QuantMatrix
         float[] cols = ArrayPool<float>.Shared.Rent(K * width);
         try
         {
+            sbyte[] codes = HasFullExpandedCodes ? _codes : GetFullCodes();
             for (int j = 0; j < width; j++)
             {
                 int src = j0 + j;
@@ -1137,7 +1234,7 @@ public sealed partial class QuantMatrix
                     float scale = _scales[scaleRow + g];
                     int c0 = g * group;
                     int p = 0;
-                    ref sbyte code0 = ref _codes[codeRow + c0];
+                    ref sbyte code0 = ref codes[codeRow + c0];
                     if (Avx2.IsSupported && group >= 8)
                     {
                         Vector256<float> sv = Vector256.Create(scale);
@@ -1256,10 +1353,11 @@ public sealed partial class QuantMatrix
 
 public QuantMatrix PermuteColumns(Func<int, int> perm)
     {
+        sbyte[] full = GetFullCodes();
         sbyte[] codes = new sbyte[N * K];
         for (int j = 0; j < N; j++)
             for (int p = 0; p < K; p++)
-                codes[j * K + p] = _codes[j * K + perm(p)];
+                codes[j * K + p] = full[j * K + perm(p)];
         return new QuantMatrix(N, K, Group, codes, (float[])_scales.Clone(), _isInt4);
     }
 
@@ -1267,12 +1365,13 @@ public QuantMatrix PermuteColumns(Func<int, int> perm)
     {
         int n = rows.Length;
         int ng = K / Group;
+        sbyte[] full = GetFullCodes();
         sbyte[] codes = new sbyte[n * K];
         float[] scales = new float[n * ng];
         for (int j = 0; j < n; j++)
         {
             int src = rows[j];
-            Array.Copy(_codes, src * K, codes, j * K, K);
+            Array.Copy(full, src * K, codes, j * K, K);
             Array.Copy(_scales, src * ng, scales, j * ng, ng);
         }
         return new QuantMatrix(n, K, Group, codes, scales, _isInt4);

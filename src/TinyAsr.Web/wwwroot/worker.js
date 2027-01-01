@@ -7,6 +7,7 @@ const DB_NAME = 'tinyasr-models-v2';
 const DB_STORE = 'models';
 const LEGACY_DB_NAMES = ['tinyasr-net-models'];
 const memCache = new Map();
+let currentLanguage = 'auto';
 const inflight = new Map();
 
 let api = null;
@@ -94,6 +95,8 @@ async function hydrateCache() {
             }
           } catch (e) { console.warn('cached gzip inflate failed', e); }
         }
+        // Large ASR weights stay on disk (IndexedDB) until a recognition actually needs them.
+        if (/\.tzf(\.gz)?$/i.test(fileName)) continue;
         memCache.set(fileName, bytes);
       }
     } finally {
@@ -119,6 +122,50 @@ function persistCache(fileName, bytes) {
     } catch { db.close(); }
   }).catch(() => {});
 }
+
+// Read one decompressed model from IndexedDB without requiring a full hydrate.
+function idbGet(fileName) {
+  return openDb().then(db => idbRequest(db.transaction(DB_STORE, 'readonly').objectStore(DB_STORE).get(cacheKey(fileName)))
+    .then(value => {
+      db.close();
+      if (value instanceof ArrayBuffer) return new Uint8Array(value);
+      if (value instanceof Uint8Array) return value;
+      return null;
+    })
+    .catch(() => { try { db.close(); } catch {} return null; }));
+}
+
+function isAsrModelFile(fileName) {
+  return /\.tzf(\.gz)?$/i.test(fileName);
+}
+
+// After .NET has built an AsrModel, the decompressed .tzf bytes in memCache are redundant.
+// IndexedDB keeps them so a later visit / language switch can reload without redownloading.
+function dropAsrMemCache(keepFileName) {
+  for (const fileName of Array.from(memCache.keys())) {
+    if (!isAsrModelFile(fileName)) continue;
+    if (keepFileName && fileName === keepFileName) continue;
+    memCache.delete(fileName);
+  }
+}
+
+const LANG_MODEL_FILES = {
+  zh: 'zh.tzf.gz',
+  en: 'en-es-it-pt.tzf.gz',
+  es: 'en-es-it-pt.tzf.gz',
+  it: 'en-es-it-pt.tzf.gz',
+  pt: 'en-es-it-pt.tzf.gz',
+  yue: 'yue.tzf.gz',
+  ja: 'ja.tzf.gz',
+};
+
+async function ensureModelInMemCache(fileName) {
+  if (memCache.has(fileName) && memCache.get(fileName).length > 0 && !isGzip(memCache.get(fileName))) {
+    return memCache.get(fileName);
+  }
+  return asyncFetchModel(fileName);
+}
+
 
 async function sha256Hex(bytes) {
   if (!self.crypto || !crypto.subtle) return null;
@@ -186,7 +233,25 @@ let sameOriginModelsBase = '';
 function asyncFetchModel(fileName) {
   if (memCache.has(fileName) && memCache.get(fileName).length > 0) return Promise.resolve(memCache.get(fileName));
   if (inflight.has(fileName)) return inflight.get(fileName);
-  const p = downloadModel(fileName).finally(() => inflight.delete(fileName));
+  const p = (async () => {
+    // Prefer IndexedDB over a network re-download when memCache was dropped after load.
+    try {
+      const cached = await idbGet(fileName);
+      if (cached && cached.length > 0) {
+        let bytes = cached;
+        if (isGzip(bytes)) {
+          const inflated = await gunzipNative(bytes);
+          if (inflated && inflated.length > 0) {
+            bytes = inflated;
+            persistCache(fileName, inflated);
+          }
+        }
+        memCache.set(fileName, bytes);
+        return bytes;
+      }
+    } catch (e) { console.warn('idb get failed', e); }
+    return downloadModel(fileName);
+  })().finally(() => inflight.delete(fileName));
   inflight.set(fileName, p);
   return p;
 }
@@ -236,6 +301,21 @@ async function ensurePrepared() {
   // Download the startup models in parallel; progress for each file is reported as it streams.
   await Promise.all(['tinylid.bin.gz', 'silero_vad.onnx.gz', 'zh.tzf.gz'].map(f => asyncFetchModel(f)));
   api.Prepare();
+  // .NET now owns the zh weights; keep tinylid/vad in mem for sync EnsureBytes, drop the large ASR bytes.
+  dropAsrMemCache();
+}
+
+async function prefetchForLanguage(language) {
+  const lang = (language || 'auto').toLowerCase();
+  const files = ['silero_vad.onnx.gz'];
+  if (lang === 'auto' || !lang) {
+    files.push('tinylid.bin.gz', 'zh.tzf.gz');
+  } else {
+    const model = LANG_MODEL_FILES[lang];
+    if (model) files.push(model);
+    else files.push('tinylid.bin.gz', 'zh.tzf.gz');
+  }
+  await Promise.all(files.map(f => ensureModelInMemCache(f)));
 }
 
 function toFloat32(samples) {
@@ -339,16 +419,24 @@ self.addEventListener('message', async (e) => {
       case 'ping':
         reply(requestId, { result: { t: Date.now() } });
         break;
-      case 'language':
-        reply(requestId, { result: api.SetLanguage(data.language || 'auto') });
+      case 'language': {
+        const chosen = api.SetLanguage(data.language || 'auto');
+        currentLanguage = chosen;
+        await prefetchForLanguage(chosen);
+        reply(requestId, { result: chosen });
         break;
+      }
       case 'prepare':
         await ensurePrepared();
         reply(requestId, { result: { ok: true } });
         break;
-      case 'start':
-        reply(requestId, { result: api.StartMicSession() });
+      case 'start': {
+        await prefetchForLanguage(currentLanguage);
+        const result = api.StartMicSession();
+        dropAsrMemCache();
+        reply(requestId, { result });
         break;
+      }
       case 'audio': {
         const pcm = toFloat32(data.samples);
         // Copy into a plain array the JSExport marshaller accepts as float[].
@@ -359,17 +447,22 @@ self.addEventListener('message', async (e) => {
         reply(requestId, { result });
         break;
       }
-      case 'stop':
+      case 'stop': {
         const result = api.Finish();
         await inflateCompressedCacheEntries();
+        dropAsrMemCache();
         reply(requestId, { result });
         break;
+      }
       case 'file': {
         const bytes = data.wav instanceof Uint8Array
           ? data.wav
           : new Uint8Array(data.wav);
+        await prefetchForLanguage(currentLanguage);
         const result = api.TranscribeWav(bytes);
         await inflateCompressedCacheEntries();
+        // Persist any newly downloaded models, then drop large ASR blobs from RAM.
+        dropAsrMemCache();
         reply(requestId, { result });
         break;
       }
