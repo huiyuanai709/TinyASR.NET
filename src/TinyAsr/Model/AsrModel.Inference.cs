@@ -347,6 +347,173 @@ public sealed partial class AsrModel
         if (prevPooled) BufPool.Return(prev);
     }
 
+    /// <summary>
+    /// Advances all pending hypotheses in <paramref name="list"/>, hitting <paramref name="cache"/>
+    /// in O(1) for previously seen (parentNode, token) pairs and batching uncached LSTM + joinerDec
+    /// projections when 2 or more unique states need computation in the same round.
+    /// </summary>
+    void AdvancePendingBatch(List<Hyp> list, DecoderCache? cache, List<Hyp>? done = null, List<Hyp>[]? buckets = null)
+    {
+        int n = list.Count;
+        if (n == 0) return;
+
+        // Collect unique uncached pending items (typically <= beam = 4).
+        var batch = new List<(Hyp Hy, int ParentNode, uint Id, DecodingState Next)>(n);
+        List<(Hyp Hy, int BatchIndex)>? dups = null;
+
+        for (int i = 0; i < n; i++)
+        {
+            Hyp hy = list[i];
+            if (!hy.Pending) continue;
+            hy.Pending = false;
+            uint id = hy.Toks[^1].Id;
+            int parent = hy.Dec.NodeId;
+
+            if (cache is not null)
+            {
+                cache.Lookups++;
+                if (cache.TryGet(parent, id, out DecodingState? hit))
+                {
+                    cache.Hits++;
+                    hy.Dec = hit!;
+                    continue;
+                }
+                int dupIdx = -1;
+                for (int b = 0; b < batch.Count; b++)
+                {
+                    if (batch[b].ParentNode == parent && batch[b].Id == id)
+                    {
+                        dupIdx = b;
+                        break;
+                    }
+                }
+                if (dupIdx >= 0)
+                {
+                    cache.Hits++;
+                    (dups ??= new List<(Hyp, int)>()).Add((hy, dupIdx));
+                    continue;
+                }
+            }
+
+            DecodingState next;
+            if (hy.Dec.Cached)
+            {
+                next = hy.Dec.Clone();
+            }
+            else
+            {
+                bool shared = done is not null && buckets is not null
+                    ? DecShared(hy.Dec, hy, list, done, buckets)
+                    : DecShared(hy.Dec, hy, list);
+                next = shared ? hy.Dec.Clone() : hy.Dec;
+            }
+            batch.Add((hy, parent, id, next));
+        }
+
+        int bc = batch.Count;
+        if (bc == 0) return;
+
+        if (bc == 1)
+        {
+            var (hy, parent, id, next) = batch[0];
+            AdvanceInPlace(next, id);
+            if (cache is not null)
+            {
+                int node = cache.Add(parent, id, next);
+                next.NodeId = node;
+            }
+            hy.Dec = next;
+        }
+        else
+        {
+            int d = _decDim;
+            int jd = _joinerDec.N;
+            float[] yBatch = BufPool.Rent(bc * d);
+            float[] outBatch = BufPool.Rent(bc * jd);
+            float[]? projBatch = null;
+
+            if (_lstm is not null)
+            {
+                int H = _lstm.Hidden;
+                int xk = _lstm.Ih.K;
+                float[] xBatch = BufPool.Rent(bc * xk);
+                float[] hBatch = BufPool.Rent(bc * H);
+                float[] cBatch = BufPool.Rent(bc * H);
+                projBatch = BufPool.Rent(bc * _lstm.Proj.N);
+                for (int b = 0; b < bc; b++)
+                {
+                    var (_, _, id, next) = batch[b];
+                    EmbRow(id).CopyTo(xBatch.AsSpan(b * xk, xk));
+                    next.H.AsSpan(0, H).CopyTo(hBatch.AsSpan(b * H, H));
+                    next.C.AsSpan(0, H).CopyTo(cBatch.AsSpan(b * H, H));
+                }
+                _lstm.StepBatch(xBatch.AsSpan(0, bc * xk), hBatch.AsSpan(0, bc * H), cBatch.AsSpan(0, bc * H), bc);
+                for (int b = 0; b < bc; b++)
+                {
+                    DecodingState next = batch[b].Next;
+                    hBatch.AsSpan(b * H, H).CopyTo(next.H.AsSpan(0, H));
+                    cBatch.AsSpan(b * H, H).CopyTo(next.C.AsSpan(0, H));
+                }
+                _lstm.ProjectBatch(hBatch.AsSpan(0, bc * H), projBatch.AsSpan(0, bc * _lstm.Proj.N), bc);
+                BufPool.Return(xBatch);
+                BufPool.Return(hBatch);
+                BufPool.Return(cBatch);
+            }
+
+            for (int b = 0; b < bc; b++)
+            {
+                var (_, _, id, next) = batch[b];
+                next.Ctx.Add(id);
+                float[] y = DecoderY(next.Ctx);
+                Span<float> yb = yBatch.AsSpan(b * d, d);
+                y.AsSpan(0, d).CopyTo(yb);
+                BufPool.Return(y);
+                if (projBatch is not null)
+                {
+                    int pn = _lstm!.Proj.N;
+                    float gate = _lstm.Gate;
+                    SimdOps.AddScaled(yb, projBatch.AsSpan(b * pn, d), gate);
+                }
+                if (next.Lang < _langDec.Count)
+                    TensorUtil.Add(yb, _langDec[next.Lang]);
+            }
+
+            _joinerDec.ApplyInto(yBatch.AsSpan(0, bc * d), bc, outBatch.AsSpan(0, bc * jd));
+
+            for (int b = 0; b < bc; b++)
+            {
+                var (hy, parent, id, next) = batch[b];
+                float[] prev = next.Out;
+                bool prevPooled = next.OutPooled;
+                float[] outv = BufPool.Rent(jd);
+                outBatch.AsSpan(b * jd, jd).CopyTo(outv.AsSpan(0, jd));
+                next.Out = outv;
+                next.OutPooled = true;
+                if (prevPooled) BufPool.Return(prev);
+                if (cache is not null)
+                {
+                    int node = cache.Add(parent, id, next);
+                    next.NodeId = node;
+                }
+                hy.Dec = next;
+            }
+
+            if (projBatch is not null) BufPool.Return(projBatch);
+            BufPool.Return(yBatch);
+            BufPool.Return(outBatch);
+        }
+
+        if (dups is not null && cache is not null)
+        {
+            foreach (var (hy, bIdx) in dups)
+            {
+                var (_, parent, id, _) = batch[bIdx];
+                if (cache.TryGet(parent, id, out DecodingState? hit))
+                    hy.Dec = hit!;
+            }
+        }
+    }
+
     ReadOnlySpan<float> EmbRow(uint id) => _decEmb.AsSpan((int)id * _decDim, _decDim);
 
     float[] DecoderY(List<uint> ctx)
@@ -508,6 +675,8 @@ public sealed partial class AsrModel
         float[] ep = _joinerEnc.ApplyPooled(enc, t);
         (Linear output, uint[] ids) = _joinerOut[lang];
         var cand = new List<(float score, int hi, int k, float lp)>(beam + 1);
+        (float Val, int Idx)[]? topRent = beam > 16 ? new (float, int)[beam] : null;
+        Span<(float Val, int Idx)> topBuf = topRent is not null ? topRent : stackalloc (float, int)[beam];
         for (int i = 0; i < t; i++)
         {
             cand.Clear();
@@ -519,24 +688,42 @@ public sealed partial class AsrModel
             for (int hi = 0; hi < nh; hi++)
             {
                 ReadOnlySpan<float> logit = lg.AsSpan(hi * vn, vn);
-                float m = SimdOps.Max(logit);
-                float lse = LogSumExpSpan(logit, m);
                 float baseLp = hyps[hi].LogP;
-                for (int k = 0; k < vn; k++)
+                if (ctx is null)
                 {
-                    float lp = logit[k] - lse;
-                    float score = baseLp + lp;
-                    if (ctx is not null)
+                    int kk = SimdOps.TopK(logit, beam, topBuf);
+                    float lse = LogSumExpSpan(logit, topBuf[0].Val);
+                    for (int t0 = 0; t0 < kk; t0++)
                     {
+                        (float raw, int k) = topBuf[t0];
+                        float lp = raw - lse;
+                        float score = baseLp + lp;
+                        if (cand.Count != beam || score > cand[^1].score)
+                        {
+                            int pos = cand.Count;
+                            while (pos > 0 && score > cand[pos - 1].score) pos--;
+                            cand.Insert(pos, (score, hi, k, lp));
+                            if (cand.Count > beam) cand.RemoveAt(cand.Count - 1);
+                        }
+                    }
+                }
+                else
+                {
+                    float m = SimdOps.Max(logit);
+                    float lse = LogSumExpSpan(logit, m);
+                    for (int k = 0; k < vn; k++)
+                    {
+                        float lp = logit[k] - lse;
+                        float score = baseLp + lp;
                         uint id0 = ids[k];
                         if (id0 != 0) score += ctx.Delta(hyps[hi].Ctx, id0);
-                    }
-                    if (cand.Count != beam || score > cand[^1].score)
-                    {
-                        int pos = cand.Count;
-                        while (pos > 0 && score > cand[pos - 1].score) pos--;
-                        cand.Insert(pos, (score, hi, k, lp));
-                        if (cand.Count > beam) cand.RemoveAt(cand.Count - 1);
+                        if (cand.Count != beam || score > cand[^1].score)
+                        {
+                            int pos = cand.Count;
+                            while (pos > 0 && score > cand[pos - 1].score) pos--;
+                            cand.Insert(pos, (score, hi, k, lp));
+                            if (cand.Count > beam) cand.RemoveAt(cand.Count - 1);
+                        }
                     }
                 }
             }
@@ -577,14 +764,7 @@ public sealed partial class AsrModel
             // Drop parents before Advance so they are not treated as Dec sharers.
             hyps.Clear();
             hyps.AddRange(next);
-            foreach (Hyp hy in next)
-            {
-                if (!hy.Pending) continue;
-                hy.Pending = false;
-                if (!hy.Dec.Cached && DecShared(hy.Dec, hy, next))
-                    hy.Dec = hy.Dec.Clone();
-                hy.Dec = Advance(hy.Dec, hy.Toks[^1].Id, cache);
-            }
+            AdvancePendingBatch(next, cache);
             BufPool.Return(hrows);
             BufPool.Return(lg);
         }
@@ -602,10 +782,12 @@ public sealed partial class AsrModel
         for (int i = 0; i < t; i++) buckets[i] = new List<Hyp>();
         var done = new List<Hyp>();
         buckets[0].Add(Hyp.Start(this, lang));
-        var lt = new List<float>();
-        var ld = new List<float>();
-        var top = new List<(float biased, int idx)>(beam + 1);
-        var cand = new List<(float score, int k, int d)>(beam + 1);
+        var cand = new List<(float score, int k, int d, float tokLp)>(beam + 1);
+        (float Val, int Idx)[]? topRent = beam > 16 ? new (float, int)[beam] : null;
+        Span<(float Val, int Idx)> topBuf = topRent is not null ? topRent : stackalloc (float, int)[beam];
+        int dnMax = _dur!.N;
+        float[]? ldRent = dnMax > 16 ? new float[dnMax] : null;
+        Span<float> ld = ldRent is not null ? ldRent : stackalloc float[dnMax];
 
         void Push(List<Hyp> list, Hyp hy)
         {
@@ -617,14 +799,6 @@ public sealed partial class AsrModel
                 o.LogP = a + MathF.Log(1f + MathF.Exp(b - a));
             }
             else list.Add(hy);
-        }
-
-        void LsmInto(ReadOnlySpan<float> v, List<float> dst)
-        {
-            float m = SimdOps.Max(v);
-            float lse = LogSumExpSpan(v, m);
-            dst.Clear();
-            for (int i = 0; i < v.Length; i++) dst.Add(v[i] - lse);
         }
 
         for (int i = 0; i < t; i++)
@@ -644,14 +818,7 @@ public sealed partial class AsrModel
                 }
                 if (cur.Count > keep) cur.RemoveRange(keep, cur.Count - keep);
 
-                foreach (Hyp hy in cur)
-                {
-                    if (!hy.Pending) continue;
-                    hy.Pending = false;
-                    if (!hy.Dec.Cached && DecShared(hy.Dec, hy, cur, done, buckets))
-                        hy.Dec = hy.Dec.Clone();
-                    hy.Dec = Advance(hy.Dec, hy.Toks[^1].Id, cache);
-                }
+                AdvancePendingBatch(cur, cache, done, buckets);
 
                 var stay = new List<Hyp>();
                 int nh = cur.Count;
@@ -662,39 +829,33 @@ public sealed partial class AsrModel
                 for (int hi = 0; hi < nh; hi++)
                 {
                     Hyp hy = cur[hi];
-                    LsmInto(lgall.AsSpan(hi * vn, vn), lt);
-                    LsmInto(ldall.AsSpan(hi * dn, dn), ld);
-                    int kk = Math.Min(beam, lt.Count);
-                    top.Clear();
-                    for (int idx = 0; idx < lt.Count; idx++)
-                    {
-                        float biased = lt[idx];
-                        if (top.Count != kk || biased > top[^1].biased)
-                        {
-                            int pos = top.Count;
-                            while (pos > 0 && biased > top[pos - 1].biased) pos--;
-                            top.Insert(pos, (biased, idx));
-                            if (top.Count > kk) top.RemoveAt(top.Count - 1);
-                        }
-                    }
+                    ReadOnlySpan<float> vLogit = lgall.AsSpan(hi * vn, vn);
+                    int kk = SimdOps.TopK(vLogit, beam, topBuf);
+                    float vLse = LogSumExpSpan(vLogit, topBuf[0].Val);
+
+                    ReadOnlySpan<float> dLogit = ldall.AsSpan(hi * dn, dn);
+                    float dm = SimdOps.Max(dLogit);
+                    float dLse = LogSumExpSpan(dLogit, dm);
+                    for (int d = 0; d < dn; d++) ld[d] = dLogit[d] - dLse;
+
                     cand.Clear();
-                    foreach ((float biased, int k) in top)
+                    for (int ti = 0; ti < kk; ti++)
                     {
-                        for (int d = 0; d < ld.Count; d++)
+                        (float raw, int k) = topBuf[ti];
+                        float tokLp = raw - vLse;
+                        uint idK = ids[k];
+                        for (int d = 0; d < dn; d++)
                         {
-                            if (ids[k] == 0 && d == 0) continue;
-                            float score = hy.LogP + biased + ld[d];
-                            if (cand.Count == beam && score <= cand[^1].score) { }
-                            else
-                            {
-                                int pos = cand.Count;
-                                while (pos > 0 && score > cand[pos - 1].score) pos--;
-                                cand.Insert(pos, (score, k, d));
-                                if (cand.Count > beam) cand.RemoveAt(cand.Count - 1);
-                            }
+                            if (idK == 0 && d == 0) continue;
+                            float score = hy.LogP + tokLp + ld[d];
+                            if (cand.Count == beam && score <= cand[^1].score) continue;
+                            int pos = cand.Count;
+                            while (pos > 0 && score > cand[pos - 1].score) pos--;
+                            cand.Insert(pos, (score, k, d, tokLp));
+                            if (cand.Count > beam) cand.RemoveAt(cand.Count - 1);
                         }
                     }
-                    foreach ((float score, int k, int d) in cand)
+                    foreach ((float score, int k, int d, float tokLp) in cand)
                     {
                         uint id = ids[k];
                         // Share decoder state for blank and non-blank; clone on Advance if shared.
@@ -715,7 +876,7 @@ public sealed partial class AsrModel
                                 nhy.Ctx = ns;
                                 nhy.LogP += dlt;
                             }
-                            nhy.Toks.Add(new AsrToken { Id = id, Frame = (uint)i, LogP = lt[k] });
+                            nhy.Toks.Add(new AsrToken { Id = id, Frame = (uint)i, LogP = tokLp });
                             nhy.Pending = true;
                         }
                         if (d == 0) Push(stay, nhy);
@@ -728,15 +889,9 @@ public sealed partial class AsrModel
                 BufPool.Return(ldall);
                 cur = stay;
             }
+            AdvancePendingBatch(cur, cache, done, buckets);
             foreach (Hyp hy in cur)
             {
-                if (hy.Pending)
-                {
-                    hy.Pending = false;
-                    if (!hy.Dec.Cached && DecShared(hy.Dec, hy, cur, done, buckets))
-                        hy.Dec = hy.Dec.Clone();
-                    hy.Dec = Advance(hy.Dec, hy.Toks[^1].Id, cache);
-                }
                 if (i + 1 >= t) Push(done, hy);
                 else Push(buckets[i + 1], hy);
             }

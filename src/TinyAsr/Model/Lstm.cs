@@ -42,8 +42,48 @@ sealed class Lstm
         if (ctRent is not null) BufPool.Return(ctRent);
     }
 
+    /// <summary>
+    /// Batched LSTM step for <paramref name="batch"/> independent sequences (typically 2..4 in beam search).
+    /// Reuses quantized weight panels across all sequences in the batch.
+    /// </summary>
+    public void StepBatch(ReadOnlySpan<float> xBatch, Span<float> hBatch, Span<float> cBatch, int batch)
+    {
+        if (batch <= 0) return;
+        int H = Hidden;
+        int stride4 = 4 * H;
+        int total4 = batch * stride4;
+        float[]? gatesRent = null, hhRent = null, ctRent = null;
+        Span<float> gates = total4 <= 4096 ? stackalloc float[total4] : (gatesRent = BufPool.Rent(total4)).AsSpan(0, total4);
+        Span<float> hh = total4 <= 4096 ? stackalloc float[total4] : (hhRent = BufPool.Rent(total4)).AsSpan(0, total4);
+        Ih.ApplyInto(xBatch.Slice(0, batch * Ih.K), batch, gates);
+        Hh.ApplyInto(hBatch.Slice(0, batch * Hh.K), batch, hh);
+        SimdOps.AddScaled(gates, hh, 1f);
+        Span<float> ct = H <= 1024 ? stackalloc float[H] : (ctRent = BufPool.Rent(H)).AsSpan(0, H);
+        for (int b = 0; b < batch; b++)
+        {
+            Span<float> gb = gates.Slice(b * stride4, stride4);
+            SimdOps.SigmoidInPlace(gb.Slice(0, H));
+            SimdOps.SigmoidInPlace(gb.Slice(H, H));
+            SimdOps.TanhInPlace(gb.Slice(2 * H, H));
+            SimdOps.SigmoidInPlace(gb.Slice(3 * H, H));
+            Span<float> cs = cBatch.Slice(b * H, H);
+            for (int i = 0; i < H; i++)
+                cs[i] = gb[H + i] * cs[i] + gb[i] * gb[2 * H + i];
+            cs.CopyTo(ct);
+            SimdOps.TanhInPlace(ct);
+            SimdOps.Multiply(hBatch.Slice(b * H, H), gb.Slice(3 * H, H), ct);
+        }
+        if (gatesRent is not null) BufPool.Return(gatesRent);
+        if (hhRent is not null) BufPool.Return(hhRent);
+        if (ctRent is not null) BufPool.Return(ctRent);
+    }
+
     /// <summary>Writes proj(h) into <paramref name="dst"/> without allocating.</summary>
     public void Project(float[] h, Span<float> dst) => Proj.ApplyInto(h.AsSpan(0, Proj.K), 1, dst);
+
+    /// <summary>Batched projection for <paramref name="batch"/> hidden rows.</summary>
+    public void ProjectBatch(ReadOnlySpan<float> hBatch, Span<float> dst, int batch)
+        => Proj.ApplyInto(hBatch.Slice(0, batch * Proj.K), batch, dst.Slice(0, batch * Proj.N));
 }
 
 sealed class DecodingState

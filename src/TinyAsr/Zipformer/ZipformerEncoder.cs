@@ -440,18 +440,14 @@ sealed class Embed
         _c0 = c0; _c1 = c1; _c2 = c2; _dwW = dwW; _dwB = dwB; _pw1 = pw1; _pw2 = pw2; _out = output; _norm = norm;
     }
 
+    internal Linear OutLinear => _out;
+
     public static Embed Load(TzfArchive w, int d0)
     {
-        float[] ow = w.Take("encoder_embed.out.weight", out int[] od);
         int ok = Fw * C3;
-        if (od[0] != d0 || TensorUtil.Product(od, 1) != ok) throw new TzfException("embed.out shape");
-        float[] ow2 = new float[d0 * ok];
-        for (int i = 0; i < d0 * ok; i++)
-        {
-            int p = i % ok;
-            int src = (p % C3) * Fw + p / C3;
-            ow2[i] = ow[(i / ok) * ok + src];
-        }
+        // Keep encoder_embed.out in its original (c, f) weight column order so INT8 weights stay
+        // prepacked in QuantMatrix with zero dequantization; ConvNeXt writes z directly in (c, f) order.
+        Linear output = TensorUtil.Linear(w, "encoder_embed.out", true, d0, ok);
         var pw1 = TensorUtil.Linear(w, "encoder_embed.convnext.pointwise_conv1", true, null, C3);
         return new Embed(
             TensorUtil.ConvLinear(w, "encoder_embed.conv.0", 8, 1),
@@ -461,7 +457,7 @@ sealed class Embed
             w.Vec("encoder_embed.convnext.depthwise_conv.bias", C3),
             pw1,
             TensorUtil.Linear(w, "encoder_embed.convnext.pointwise_conv2", true, C3, pw1.N),
-            new Linear(ow2, d0, ok, w.Vec("encoder_embed.out.bias", d0)),
+            output,
             BiasNorm.Load(w, "encoder_embed.out_norm", d0));
     }
 
@@ -526,34 +522,60 @@ sealed class Embed
         int t = tIn - 6;
         int row = Fw * C3;
         float[] z = BufPool.Rent(t * row);
-        float[] y = BufPool.Rent(row);
-        float[] h = BufPool.Rent(Fw * _pw1.N);
-        float[] zb = BufPool.Rent(Fw * _pw2.N);
-        for (int i = 0; i < t; i++)
+        if (t <= 0) return z;
+
+        const int TileT = 64;
+        int tileCap = Math.Min(t, TileT);
+        float[] y = BufPool.Rent(tileCap * row);
+        float[] h = BufPool.Rent(tileCap * Fw * _pw1.N);
+        float[] zb = BufPool.Rent(tileCap * row);
+        for (int i0 = 0; i0 < t; i0 += TileT)
         {
-            for (int f = 0; f < Fw; f++)
+            int tChunk = Math.Min(TileT, t - i0);
+            for (int ti = 0; ti < tChunk; ti++)
             {
-                int f0 = Math.Max(0, 3 - f);
-                int f1 = Math.Min(7, Fw + 3 - f);
-                Span<float> a = y.AsSpan(f * C3, C3);
-                _dwB.AsSpan().CopyTo(a);
-                for (int dt = 0; dt < 7; dt++)
+                int i = i0 + ti;
+                int yBase = ti * row;
+                for (int f = 0; f < Fw; f++)
                 {
-                    for (int df = f0; df < f1; df++)
+                    int f0 = Math.Max(0, 3 - f);
+                    int f1 = Math.Min(7, Fw + 3 - f);
+                    Span<float> a = y.AsSpan(yBase + f * C3, C3);
+                    _dwB.AsSpan().CopyTo(a);
+                    for (int dt = 0; dt < 7; dt++)
                     {
-                        int ff = f + df - 3;
-                        ReadOnlySpan<float> ww = _dwW.AsSpan((dt * 7 + df) * C3, C3);
-                        ReadOnlySpan<float> xx = rows.AsSpan((i + dt) * row + ff * C3, C3);
-                        SimdOps.AddProduct(a, ww, xx);
+                        int rowBase = (i + dt) * row;
+                        int wBase = dt * 7;
+                        for (int df = f0; df < f1; df++)
+                        {
+                            int ff = f + df - 3;
+                            ReadOnlySpan<float> ww = _dwW.AsSpan((wBase + df) * C3, C3);
+                            ReadOnlySpan<float> xx = rows.AsSpan(rowBase + ff * C3, C3);
+                            SimdOps.AddProduct(a, ww, xx);
+                        }
                     }
                 }
             }
-            _pw1.ApplyInto(y.AsSpan(0, row), Fw, h.AsSpan(0, Fw * _pw1.N));
-            Acts.SwooshL(h.AsSpan(0, Fw * _pw1.N));
-            _pw2.ApplyInto(h.AsSpan(0, Fw * _pw1.N), Fw, zb.AsSpan(0, row));
-            ReadOnlySpan<float> skip = rows.AsSpan((3 + i) * row, row);
-            for (int c = 0; c < row; c++) zb[c] += skip[c];
-            Array.Copy(zb, 0, z, i * row, row);
+            int mChunk = tChunk * Fw;
+            Span<float> hSpan = h.AsSpan(0, mChunk * _pw1.N);
+            Span<float> zbSpan = zb.AsSpan(0, tChunk * row);
+            _pw1.ApplyInto(y.AsSpan(0, tChunk * row), mChunk, hSpan);
+            Acts.SwooshL(hSpan);
+            _pw2.ApplyInto(hSpan, mChunk, zbSpan);
+            TensorUtil.Add(zbSpan, rows.AsSpan((3 + i0) * row, tChunk * row));
+
+            // Transpose each frame from (f, c) to (c, f) to match encoder_embed.out's original column order.
+            for (int ti = 0; ti < tChunk; ti++)
+            {
+                int srcBase = ti * row;
+                int dstBase = (i0 + ti) * row;
+                for (int f = 0; f < Fw; f++)
+                {
+                    int sf = srcBase + f * C3;
+                    for (int c = 0; c < C3; c++)
+                        z[dstBase + c * Fw + f] = zb[sf + c];
+                }
+            }
         }
         BufPool.Return(y);
         BufPool.Return(h);

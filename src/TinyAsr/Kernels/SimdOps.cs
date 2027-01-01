@@ -778,4 +778,112 @@ public static class SimdOps
         for (; i < n; i++) s += x[i] * x[i];
         return s;
     }
+
+    /// <summary>
+    /// Finds the top <paramref name="k"/> (value, index) pairs in descending order from <paramref name="x"/>
+    /// into <paramref name="dst"/> (which must have length &gt;= k). Uses SIMD threshold skipping so
+    /// 99%+ of vocabulary logits are skipped 8 (AVX) or 4 (Vector128) at a time.
+    /// Returns the number of entries written (min(k, x.Length)); dst[0].Val is the exact max.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static int TopK(ReadOnlySpan<float> x, int k, Span<(float Val, int Idx)> dst)
+    {
+        int n = x.Length;
+        int kk = Math.Min(k, n);
+        if (kk <= 0) return 0;
+
+        int count = 0;
+        int i = 0;
+        for (; i < kk; i++)
+        {
+            float v = x[i];
+            int pos = count;
+            while (pos > 0 && v > dst[pos - 1].Val)
+            {
+                dst[pos] = dst[pos - 1];
+                pos--;
+            }
+            dst[pos] = (v, i);
+            count++;
+        }
+
+        float thresh = dst[kk - 1].Val;
+        ref float xr = ref MemoryMarshal.GetReference(x);
+
+        if (Avx.IsSupported && n - i >= 8)
+        {
+            Vector256<float> tv = Vector256.Create(thresh);
+            for (; i <= n - 8; i += 8)
+            {
+                Vector256<float> vec = Vector256.LoadUnsafe(ref Unsafe.Add(ref xr, i));
+                int mask = Avx.MoveMask(Avx.CompareGreaterThan(vec, tv));
+                if (mask == 0) continue;
+                while (mask != 0)
+                {
+                    int bit = System.Numerics.BitOperations.TrailingZeroCount(mask);
+                    mask &= mask - 1;
+                    int idx = i + bit;
+                    float v = Unsafe.Add(ref xr, idx);
+                    if (v > thresh)
+                    {
+                        int pos = kk - 1;
+                        while (pos > 0 && v > dst[pos - 1].Val)
+                        {
+                            dst[pos] = dst[pos - 1];
+                            pos--;
+                        }
+                        dst[pos] = (v, idx);
+                        thresh = dst[kk - 1].Val;
+                        tv = Vector256.Create(thresh);
+                    }
+                }
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated && n - i >= 4)
+        {
+            Vector128<float> tv = Vector128.Create(thresh);
+            for (; i <= n - 4; i += 4)
+            {
+                Vector128<float> vec = Vector128.LoadUnsafe(ref Unsafe.Add(ref xr, i));
+                uint mask = Vector128.GreaterThan(vec, tv).ExtractMostSignificantBits();
+                if (mask == 0) continue;
+                while (mask != 0)
+                {
+                    int bit = System.Numerics.BitOperations.TrailingZeroCount(mask);
+                    mask &= mask - 1;
+                    int idx = i + bit;
+                    float v = Unsafe.Add(ref xr, idx);
+                    if (v > thresh)
+                    {
+                        int pos = kk - 1;
+                        while (pos > 0 && v > dst[pos - 1].Val)
+                        {
+                            dst[pos] = dst[pos - 1];
+                            pos--;
+                        }
+                        dst[pos] = (v, idx);
+                        thresh = dst[kk - 1].Val;
+                        tv = Vector128.Create(thresh);
+                    }
+                }
+            }
+        }
+
+        for (; i < n; i++)
+        {
+            float v = Unsafe.Add(ref xr, i);
+            if (v > thresh)
+            {
+                int pos = kk - 1;
+                while (pos > 0 && v > dst[pos - 1].Val)
+                {
+                    dst[pos] = dst[pos - 1];
+                    pos--;
+                }
+                dst[pos] = (v, i);
+                thresh = dst[kk - 1].Val;
+            }
+        }
+        return kk;
+    }
 }
