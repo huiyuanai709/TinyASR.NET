@@ -17,7 +17,7 @@ public sealed partial class LidModel
     readonly int _nMels, _d, _heads;
     readonly List<string> _langs;
     readonly List<int[]> _sisters;
-    readonly float[] _melFilters;
+    readonly Linear _melProj;
     readonly LidFft _fft = new();
     readonly float[] _pos;
     readonly Linear _conv1, _conv2;
@@ -30,7 +30,7 @@ public sealed partial class LidModel
         float[] lnOutW, float[] lnOutB, float[] pool, float[] poolB, float[] normW, float[] normB, Linear head)
     {
         _nMels = nMels; _d = d; _heads = heads; _langs = langs; _sisters = sisters;
-        _melFilters = melFilters; _pos = pos; _conv1 = conv1; _conv2 = conv2; _layers = layers;
+        _melProj = new Linear(melFilters, nMels, NBins, null); _pos = pos; _conv1 = conv1; _conv2 = conv2; _layers = layers;
         _lnOutW = lnOutW; _lnOutB = lnOutB; _pool = pool; _poolB = poolB; _normW = normW; _normB = normB; _head = head;
     }
 
@@ -206,26 +206,101 @@ public sealed partial class LidModel
             }
             return data;
         }
+        public bool TryMatQuant(int rows, int cols, out sbyte[]? codes, out float[]? scales, out int group, out float[]? dense)
+        {
+            int kind = U8();
+            if (U32() != rows || U32() != cols) throw new InvalidDataException("unexpected tensor shape");
+            int n = checked(rows * cols);
+            if (kind == 0)
+            {
+                codes = null; scales = null; group = 0;
+                dense = F32s(n);
+                return false;
+            }
+            if (kind != 1) throw new InvalidDataException("unknown tensor kind");
+            group = U32();
+            if (group == 0 || n % group != 0 || n % 2 != 0) throw new InvalidDataException("bad quantization group");
+            scales = new float[n / group];
+            var sc = Take(n / group * 2);
+            for (int i = 0; i < scales.Length; i++)
+                scales[i] = F16ToF32(System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(sc.Slice(i * 2, 2)));
+            var packed = Take(n / 2);
+            if (cols % group == 0)
+            {
+                codes = new sbyte[n];
+                int pairs = n >> 1;
+                for (int p = 0; p < pairs; p++)
+                {
+                    byte b = packed[p];
+                    codes[p * 2] = (sbyte)((b & 15) - 8);
+                    codes[p * 2 + 1] = (sbyte)((b >> 4) - 8);
+                }
+                dense = null;
+                return true;
+            }
+            codes = null;
+            dense = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                byte b = packed[i >> 1];
+                int nib = (i & 1) == 0 ? (b & 15) : (b >> 4);
+                dense[i] = (nib - 8) * scales[i / group];
+            }
+            return false;
+        }
         public Linear Linear(int rows, int cols, bool bias)
         {
-            float[] w = Mat(rows, cols);
-            float[]? b = bias ? Vec(rows) : null;
-            return new Linear(w, rows, cols, b);
+            if (TryMatQuant(rows, cols, out sbyte[]? codes, out float[]? scales, out int group, out float[]? dense))
+            {
+                float[]? b = bias ? Vec(rows) : null;
+                return new Linear(new QuantMatrix(rows, cols, group, codes!, scales!, isInt4: true), b);
+            }
+            else
+            {
+                float[]? b = bias ? Vec(rows) : null;
+                return new Linear(dense!, rows, cols, b);
+            }
         }
         public Linear LinearQkv(int d, float qScale)
         {
-            float[] q = Mat(d, d); float[] qb = Vec(d);
-            float[] k = Mat(d, d);
-            float[] v = Mat(d, d); float[] vb = Vec(d);
-            for (int i = 0; i < q.Length; i++) q[i] *= qScale;
+            bool qIsQ = TryMatQuant(d, d, out sbyte[]? qc, out float[]? qs, out int qg, out float[]? qf);
+            float[] qb = Vec(d);
+            bool kIsQ = TryMatQuant(d, d, out sbyte[]? kc, out float[]? ks, out int kg, out float[]? kf);
+            bool vIsQ = TryMatQuant(d, d, out sbyte[]? vc, out float[]? vs, out int vg, out float[]? vf);
+            float[] vb = Vec(d);
             for (int i = 0; i < qb.Length; i++) qb[i] *= qScale;
+            float[] bias = new float[3 * d];
+            Array.Copy(qb, 0, bias, 0, d);
+            Array.Copy(vb, 0, bias, 2 * d, d);
+            if (qIsQ && kIsQ && vIsQ && qg == kg && qg == vg)
+            {
+                for (int i = 0; i < qs!.Length; i++) qs[i] *= qScale;
+                sbyte[] codes = new sbyte[3 * d * d];
+                Array.Copy(qc!, 0, codes, 0, d * d);
+                Array.Copy(kc!, 0, codes, d * d, d * d);
+                Array.Copy(vc!, 0, codes, 2 * d * d, d * d);
+                int ng = qs.Length;
+                float[] scales = new float[3 * ng];
+                Array.Copy(qs, 0, scales, 0, ng);
+                Array.Copy(ks!, 0, scales, ng, ng);
+                Array.Copy(vs!, 0, scales, 2 * ng, ng);
+                return new Linear(new QuantMatrix(3 * d, d, qg, codes, scales, isInt4: true), bias);
+            }
+            static float[] ToDense(bool isQ, sbyte[]? c, float[]? s, int g, float[]? f, int n)
+            {
+                if (!isQ) return f!;
+                float[] d2 = new float[n];
+                for (int i = 0; i < n; i++) d2[i] = c![i] * s![i / g];
+                return d2;
+            }
+            float[] q = ToDense(qIsQ, qc, qs, qg, qf, d * d);
+            float[] k = ToDense(kIsQ, kc, ks, kg, kf, d * d);
+            float[] v = ToDense(vIsQ, vc, vs, vg, vf, d * d);
+            for (int i = 0; i < q.Length; i++) q[i] *= qScale;
             float[] w = new float[3 * d * d];
             Array.Copy(q, 0, w, 0, d * d);
             Array.Copy(k, 0, w, d * d, d * d);
             Array.Copy(v, 0, w, 2 * d * d, d * d);
-            float[] bias = new float[3 * d];
-            Array.Copy(qb, 0, bias, 0, d);
-            Array.Copy(vb, 0, bias, 2 * d, d);
             return new Linear(w, 3 * d, d, bias);
         }
     }

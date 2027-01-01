@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Wasm;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace TinyAsr.Kernels;
@@ -14,7 +15,7 @@ namespace TinyAsr.Kernels;
 /// outputs once per Apply and reuses it across input rows (Magika / SimdPaddleOCR style),
 /// with AVX2/FMA (and AVX-512 when available) broadcast-FMA microkernels.
 /// </summary>
-public sealed class QuantMatrix
+public sealed partial class QuantMatrix
 {
     const int PanelAvx2 = 8;
     const int PanelAvx512 = 16;
@@ -26,12 +27,12 @@ public sealed class QuantMatrix
     readonly float[] _scales;
     readonly bool _isInt4;
     readonly sbyte[]? _wasmPackedCodes;
-    readonly float[]? _wasmPackedScales;
+    readonly float[]? _packedScales;
 
     public QuantMatrix(int n, int k, int group, sbyte[] codes, float[] scales)
         : this(n, k, group, codes, scales, isInt4: false) { }
 
-    QuantMatrix(int n, int k, int group, sbyte[] codes, float[] scales, bool isInt4)
+    internal QuantMatrix(int n, int k, int group, sbyte[] codes, float[] scales, bool isInt4)
     {
         if (n <= 0 || k <= 0 || group <= 0 || k % group != 0)
             throw new ArgumentException("invalid quant shape");
@@ -43,9 +44,16 @@ public sealed class QuantMatrix
         _codes = codes;
         _scales = scales;
         _isInt4 = isInt4;
-        if (PackedSimd.IsSupported && (group & 15) == 0 && n >= 4)
+        if (Avx2.IsSupported && (group & 31) == 0 && n >= 4)
         {
-            PackWasmPanels(n, k, group, codes, scales, out _wasmPackedCodes, out _wasmPackedScales);
+            if (isInt4 && group <= 256)
+                PackAvx2Int4Panels(n, k, group, codes, scales, out _avx2PackedU4, out _packedScales);
+            else
+                PackAvx2Int8Panels(n, k, group, codes, scales, out _avx2PackedCodes, out _packedScales);
+        }
+        else if ((PackedSimd.IsSupported || AdvSimd.Arm64.IsSupported) && (group & 15) == 0 && n >= 4)
+        {
+            PackWasmPanels(n, k, group, codes, scales, out _wasmPackedCodes, out _packedScales);
         }
     }
 
@@ -199,6 +207,16 @@ public sealed class QuantMatrix
             GemmInt8PackedSimd(a, m, y, ng);
             return;
         }
+        if (Avx2.IsSupported && (Group & 31) == 0)
+        {
+            GemmInt8Avx2(a, m, y, ng);
+            return;
+        }
+        if (AdvSimd.Arm64.IsSupported && (Group & 15) == 0)
+        {
+            GemmInt8Arm64(a, m, y, ng);
+            return;
+        }
 
         bool use512 = Avx512F.IsSupported && N >= PanelAvx512;
         int panelW = use512 ? PanelAvx512 : PanelAvx2;
@@ -314,12 +332,12 @@ public sealed class QuantMatrix
 
             ref float yRef = ref MemoryMarshal.GetReference(y);
             int nPanels = n >> 2;
-            if (nPanels > 0 && _wasmPackedCodes is not null && _wasmPackedScales is not null)
+            if (nPanels > 0 && _wasmPackedCodes is not null && _packedScales is not null)
             {
                 if (_isInt4 && group <= 256)
-                    GemmWasmInt4Packed(ref qaRef, ref saRef, ref _wasmPackedCodes[0], ref _wasmPackedScales[0], ref yRef, m, n, k, group, ng, nPanels);
+                    GemmWasmInt4Packed(ref qaRef, ref saRef, ref _wasmPackedCodes[0], ref _packedScales[0], ref yRef, m, n, k, group, ng, nPanels);
                 else
-                    GemmWasmInt8Packed(ref qaRef, ref saRef, ref _wasmPackedCodes[0], ref _wasmPackedScales[0], ref yRef, m, n, k, group, ng, nPanels);
+                    GemmWasmInt8Packed(ref qaRef, ref saRef, ref _wasmPackedCodes[0], ref _packedScales[0], ref yRef, m, n, k, group, ng, nPanels);
             }
 
             int j0 = nPanels << 2;
@@ -948,6 +966,13 @@ public sealed class QuantMatrix
             }
             AddStore128Pair(ref yBase, i, j0, n, z0a, z0b);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static void AddStore128(ref float yBase, int row, int j0, int n, Vector128<float> z)
+    {
+        ref float d0 = ref Unsafe.Add(ref yBase, row * n + j0);
+        (Vector128.LoadUnsafe(ref d0) + z).StoreUnsafe(ref d0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

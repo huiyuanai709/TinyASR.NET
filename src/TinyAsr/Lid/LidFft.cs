@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace TinyAsr.Lid;
 
 /// <summary>400-point real Hann-windowed FFT via 16×25 Cooley–Tukey (tinylid / Whisper).</summary>
@@ -33,6 +35,7 @@ sealed class LidFft
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     static void Fft5(Span<float> r, Span<float> i)
     {
         const float C1 = 0.309017f, S1 = 0.9510565f, C2 = -0.809017f, S2 = 0.58778524f;
@@ -53,20 +56,27 @@ sealed class LidFft
         r[3] = m2r - s2r; i[3] = m2i - s2i;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Power(ReadOnlySpan<float> x, Span<float> output)
     {
-        // gr/gi: 16 x 25
-        float[] gr = new float[16 * 25];
-        float[] gi = new float[16 * 25];
+        // Zero-allocation stack scratch: gr/gi (16 x 25 = 400 floats each) + tr/ti (5 x 5 = 25 floats each)
+        Span<float> gr = stackalloc float[16 * 25];
+        Span<float> gi = stackalloc float[16 * 25];
         Span<float> rr = stackalloc float[16];
         Span<float> ii = stackalloc float[16];
+        float[] hann = _hann;
+        var tw16 = _tw16;
+        var tw25 = _tw25;
+        var tw400 = _tw400;
+        int[] bitrev = Bitrev16;
+
         for (int n2 = 0; n2 < 25; n2++)
         {
-            rr.Clear(); ii.Clear();
+            ii.Clear();
             for (int n1 = 0; n1 < 16; n1++)
             {
                 int idx = 25 * n1 + n2;
-                rr[Bitrev16[n1]] = x[idx] * _hann[idx];
+                rr[bitrev[n1]] = x[idx] * hann[idx];
             }
             for (int s = 0; s < 16; s += 2)
             {
@@ -75,12 +85,12 @@ sealed class LidFft
             }
             for (int len = 4; len <= 16; len <<= 1)
             {
-                int half = len / 2, step = 16 / len;
+                int half = len >> 1, step = 16 / len;
                 for (int s = 0; s < 16; s += len)
                 {
                     for (int k = 0; k < half; k++)
                     {
-                        var (c, d) = _tw16[k * step];
+                        var (c, d) = tw16[k * step];
                         int a = s + k, b = s + k + half;
                         float xr = rr[b] * c - ii[b] * d;
                         float xi = rr[b] * d + ii[b] * c;
@@ -91,35 +101,44 @@ sealed class LidFft
             }
             for (int k1 = 0; k1 < 16; k1++)
             {
-                var (c, d) = _tw400[(k1 * n2) % NFft];
-                gr[k1 * 25 + n2] = rr[k1] * c - ii[k1] * d;
-                gi[k1 * 25 + n2] = rr[k1] * d + ii[k1] * c;
+                var (c, d) = tw400[(k1 * n2) % NFft];
+                int gIdx = k1 * 25 + n2;
+                gr[gIdx] = rr[k1] * c - ii[k1] * d;
+                gi[gIdx] = rr[k1] * d + ii[k1] * c;
             }
         }
         Span<float> r5 = stackalloc float[5];
         Span<float> i5 = stackalloc float[5];
-        float[,] tr = new float[5, 5];
-        float[,] ti = new float[5, 5];
+        Span<float> tr = stackalloc float[25];
+        Span<float> ti = stackalloc float[25];
         for (int k1 = 0; k1 < 16; k1++)
         {
+            int kBase = k1 * 25;
             for (int m2 = 0; m2 < 5; m2++)
             {
                 for (int q = 0; q < 5; q++)
                 {
-                    r5[q] = gr[k1 * 25 + 5 * q + m2];
-                    i5[q] = gi[k1 * 25 + 5 * q + m2];
+                    int gIdx = kBase + 5 * q + m2;
+                    r5[q] = gr[gIdx];
+                    i5[q] = gi[gIdx];
                 }
                 Fft5(r5, i5);
                 for (int q1 = 0; q1 < 5; q1++)
                 {
-                    var (c, d) = _tw25[(q1 * m2) % 25];
-                    tr[q1, m2] = r5[q1] * c - i5[q1] * d;
-                    ti[q1, m2] = r5[q1] * d + i5[q1] * c;
+                    var (c, d) = tw25[(q1 * m2) % 25];
+                    int tIdx = q1 * 5 + m2;
+                    tr[tIdx] = r5[q1] * c - i5[q1] * d;
+                    ti[tIdx] = r5[q1] * d + i5[q1] * c;
                 }
             }
             for (int q1 = 0; q1 < 5; q1++)
             {
-                for (int m2 = 0; m2 < 5; m2++) { r5[m2] = tr[q1, m2]; i5[m2] = ti[q1, m2]; }
+                int tBase = q1 * 5;
+                for (int m2 = 0; m2 < 5; m2++)
+                {
+                    r5[m2] = tr[tBase + m2];
+                    i5[m2] = ti[tBase + m2];
+                }
                 Fft5(r5, i5);
                 for (int q2 = 0; q2 < 5; q2++)
                 {
