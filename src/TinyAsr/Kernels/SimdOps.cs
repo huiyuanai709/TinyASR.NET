@@ -1,3 +1,4 @@
+using System.Threading.Tasks;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -534,7 +535,35 @@ public static class SimdOps
         }
     }
 
-    public static void Swash(Span<float> x)
+    public static unsafe void Swash(Span<float> x)
+    {
+        int n = x.Length;
+        if (!OperatingSystem.IsBrowser() && Environment.ProcessorCount > 1 && n >= 65_536)
+        {
+            int workers = Math.Min(Environment.ProcessorCount, n / 32_768);
+            if (workers > 1)
+            {
+                int chunk = ((n + workers - 1) / workers + 7) & ~7;
+                int actualWorkers = (n + chunk - 1) / chunk;
+                fixed (float* ptr = x)
+                {
+                    nint pInt = (nint)ptr;
+                    Parallel.For(0, actualWorkers, w =>
+                    {
+                        int off = w * chunk;
+                        int len = Math.Min(chunk, n - off);
+                        if (len > 0)
+                            SwashCore(new Span<float>((float*)pInt + off, len));
+                    });
+                }
+                return;
+            }
+        }
+        SwashCore(x);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    static void SwashCore(Span<float> x)
     {
         int n = x.Length;
         int i = 0;

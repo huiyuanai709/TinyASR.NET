@@ -122,8 +122,7 @@ public sealed class ZapEncoder
         if (tc == 0) return (Array.Empty<float>(), 0);
 
         for (int i = 0; i < tc; i++)
-            for (int c = 0; c < D0; c++)
-                e[i * D0 + c] += langVec[c];
+            TensorUtil.Add(e.AsSpan(i * D0, D0), langVec);
 
         int tPad = ((tc + _dsMax - 1) / _dsMax) * _dsMax;
         if (tPad > tc)
@@ -273,36 +272,46 @@ sealed class ZapEmbed
         var (rows, tc, _) = Conv3Swash(x1, t1, f1, _c2, cin: 64, st: 1, sf: 2, pf: 0, pad: 3);
         BufPool.Return(x1);
 
+        const int TileT = 64;
         int row = Fw * C3;
+        int tileCap = Math.Min(tc, TileT);
         float[] z = BufPool.Rent(tc * row);
-        float[] y = BufPool.Rent(row);
-        float[] h = BufPool.Rent(Fw * _pw1.N);
-        float[] zb = BufPool.Rent(row);
-        for (int i = 0; i < tc; i++)
+        float[] y = BufPool.Rent(tileCap * row);
+        float[] h = BufPool.Rent(tileCap * Fw * _pw1.N);
+        for (int i0 = 0; i0 < tc; i0 += TileT)
         {
-            for (int f = 0; f < Fw; f++)
+            int tChunk = Math.Min(TileT, tc - i0);
+            for (int ti = 0; ti < tChunk; ti++)
             {
-                Span<float> a = y.AsSpan(f * C3, C3);
-                _dwB.AsSpan().CopyTo(a);
-                int f0b = 3 - Math.Min(3, f);
-                int f1b = Math.Min(7, Fw + 3 - f);
-                for (int dt = 0; dt < 7; dt++)
+                int i = i0 + ti;
+                int yBase = ti * row;
+                for (int f = 0; f < Fw; f++)
                 {
-                    for (int df = f0b; df < f1b; df++)
+                    Span<float> a = y.AsSpan(yBase + f * C3, C3);
+                    _dwB.AsSpan().CopyTo(a);
+                    int f0b = 3 - Math.Min(3, f);
+                    int f1b = Math.Min(7, Fw + 3 - f);
+                    for (int dt = 0; dt < 7; dt++)
                     {
-                        int ff = f + df - 3;
-                        ReadOnlySpan<float> ww = _dwW.AsSpan((dt * 7 + df) * C3, C3);
-                        ReadOnlySpan<float> xx = rows.AsSpan((i + dt) * row + ff * C3, C3);
-                        SimdOps.AddProduct(a, ww, xx);
+                        int rowBase = (i + dt) * row;
+                        int wBase = dt * 7;
+                        for (int df = f0b; df < f1b; df++)
+                        {
+                            int ff = f + df - 3;
+                            ReadOnlySpan<float> ww = _dwW.AsSpan((wBase + df) * C3, C3);
+                            ReadOnlySpan<float> xx = rows.AsSpan(rowBase + ff * C3, C3);
+                            SimdOps.AddProduct(a, ww, xx);
+                        }
                     }
                 }
             }
-            _pw1.ApplyInto(y.AsSpan(0, row), Fw, h.AsSpan(0, Fw * _pw1.N));
-            Acts.Swash(h.AsSpan(0, Fw * _pw1.N));
-            _pw2.ApplyInto(h.AsSpan(0, Fw * _pw1.N), Fw, zb.AsSpan(0, row));
-            ReadOnlySpan<float> skip = rows.AsSpan((3 + i) * row, row);
-            for (int c = 0; c < row; c++) zb[c] += skip[c];
-            zb.AsSpan(0, row).CopyTo(z.AsSpan(i * row, row));
+            int mChunk = tChunk * Fw;
+            Span<float> hSpan = h.AsSpan(0, mChunk * _pw1.N);
+            Span<float> zSpan = z.AsSpan(i0 * row, tChunk * row);
+            _pw1.ApplyInto(y.AsSpan(0, tChunk * row), mChunk, hSpan);
+            Acts.Swash(hSpan);
+            _pw2.ApplyInto(hSpan, mChunk, zSpan);
+            TensorUtil.Add(zSpan, rows.AsSpan((3 + i0) * row, tChunk * row));
         }
 
         float[] output = _out.ApplyPooled(z.AsSpan(0, tc * row), tc);
@@ -310,7 +319,6 @@ sealed class ZapEmbed
         BufPool.Return(z);
         BufPool.Return(y);
         BufPool.Return(h);
-        BufPool.Return(zb);
         BufPool.Return(rows);
         return (output, tc);
     }
@@ -320,37 +328,107 @@ sealed class ZapEmbed
         int to = (t - 3) / st + 1;
         int fo = (f + 2 * pf - 3) / sf + 1;
         int n = lin.N;
-        int yLen = (to + 2 * pad) * fo * n;
+        int bodyLen = to * fo * n;
+        int padLen = pad * fo * n;
+        int yLen = bodyLen + 2 * padLen;
         float[] y = BufPool.Rent(yLen);
-        y.AsSpan(0, yLen).Clear();
-        float[] col = BufPool.Rent(to * fo * 9 * cin);
-        for (int i = 0; i < to; i++)
+        if (pad > 0)
         {
-            for (int j = 0; j < fo; j++)
+            y.AsSpan(0, padLen).Clear();
+            y.AsSpan(padLen + bodyLen, padLen).Clear();
+        }
+
+        int k = 9 * cin;
+        int m = to * fo;
+        float[] col = BufPool.Rent(m * k);
+        if (pf == 0)
+        {
+            int block3 = 3 * cin;
+            int fStride = f * cin;
+            int sfStride = sf * cin;
+            for (int i = 0; i < to; i++)
             {
-                Span<float> row = col.AsSpan(((i * fo + j) * 9) * cin, 9 * cin);
-                for (int a = 0; a < 3; a++)
+                int t0 = i * st;
+                int xRow0 = t0 * fStride;
+                int xRow1 = xRow0 + fStride;
+                int xRow2 = xRow1 + fStride;
+                int dstBase = i * fo * k;
+                for (int j = 0; j < fo; j++)
                 {
-                    for (int b = 0; b < 3; b++)
+                    int xOff = j * sfStride;
+                    int dOff = dstBase + j * k;
+                    x.Slice(xRow0 + xOff, block3).CopyTo(col.AsSpan(dOff, block3));
+                    x.Slice(xRow1 + xOff, block3).CopyTo(col.AsSpan(dOff + block3, block3));
+                    x.Slice(xRow2 + xOff, block3).CopyTo(col.AsSpan(dOff + 2 * block3, block3));
+                }
+            }
+        }
+        else if (cin == 1 && pf == 1 && sf == 1)
+        {
+            for (int i = 0; i < to; i++)
+            {
+                int t0 = i * st;
+                int r0 = t0 * f;
+                int r1 = r0 + f;
+                int r2 = r1 + f;
+                int dstBase = i * fo * 9;
+                // j == 0 (left edge: b=0 is padded 0)
+                {
+                    int d = dstBase;
+                    col[d + 0] = 0f; col[d + 1] = x[r0]; col[d + 2] = x[r0 + 1];
+                    col[d + 3] = 0f; col[d + 4] = x[r1]; col[d + 5] = x[r1 + 1];
+                    col[d + 6] = 0f; col[d + 7] = x[r2]; col[d + 8] = x[r2 + 1];
+                }
+                for (int j = 1; j < fo - 1; j++)
+                {
+                    int d = dstBase + j * 9;
+                    int fj = j - 1;
+                    col[d + 0] = x[r0 + fj]; col[d + 1] = x[r0 + fj + 1]; col[d + 2] = x[r0 + fj + 2];
+                    col[d + 3] = x[r1 + fj]; col[d + 4] = x[r1 + fj + 1]; col[d + 5] = x[r1 + fj + 2];
+                    col[d + 6] = x[r2 + fj]; col[d + 7] = x[r2 + fj + 1]; col[d + 8] = x[r2 + fj + 2];
+                }
+                // j == fo - 1 (right edge: b=2 is padded 0)
+                if (fo > 1)
+                {
+                    int j = fo - 1;
+                    int d = dstBase + j * 9;
+                    int fj = j - 1;
+                    col[d + 0] = x[r0 + fj]; col[d + 1] = x[r0 + fj + 1]; col[d + 2] = 0f;
+                    col[d + 3] = x[r1 + fj]; col[d + 4] = x[r1 + fj + 1]; col[d + 5] = 0f;
+                    col[d + 6] = x[r2 + fj]; col[d + 7] = x[r2 + fj + 1]; col[d + 8] = 0f;
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < to; i++)
+            {
+                for (int j = 0; j < fo; j++)
+                {
+                    Span<float> row = col.AsSpan((i * fo + j) * k, k);
+                    for (int a = 0; a < 3; a++)
                     {
-                        int tt = i * st + a;
-                        int ff = j * sf + b - pf;
-                        Span<float> d = row.Slice((a * 3 + b) * cin, cin);
-                        if (ff >= 0 && ff < f)
+                        for (int b = 0; b < 3; b++)
                         {
-                            int s0 = (tt * f + ff) * cin;
-                            x.Slice(s0, cin).CopyTo(d);
+                            int tt = i * st + a;
+                            int ff = j * sf + b - pf;
+                            Span<float> d = row.Slice((a * 3 + b) * cin, cin);
+                            if (ff >= 0 && ff < f)
+                            {
+                                int s0 = (tt * f + ff) * cin;
+                                x.Slice(s0, cin).CopyTo(d);
+                            }
+                            else d.Clear();
                         }
-                        else d.Clear();
                     }
                 }
             }
         }
-        float[] yb = lin.ApplyPooled(col.AsSpan(0, to * fo * 9 * cin), to * fo);
-        Acts.Swash(yb.AsSpan(0, to * fo * n));
-        yb.AsSpan(0, to * fo * n).CopyTo(y.AsSpan(pad * fo * n, to * fo * n));
+
+        Span<float> yBody = y.AsSpan(padLen, bodyLen);
+        lin.ApplyInto(col.AsSpan(0, m * k), m, yBody);
+        Acts.Swash(yBody);
         BufPool.Return(col);
-        BufPool.Return(yb);
         return (y, to, fo);
     }
 }
@@ -403,7 +481,7 @@ sealed class ZapConv
         int d = _dim, k = _kernel, leftPad = k - 1;
         float[] xs = BufPool.Rent(x.Length);
         x.CopyTo(xs);
-        for (int i = 0; i < x.Length; i++) xs[i] *= 3f;
+        SimdOps.ScaleInPlace(xs.AsSpan(0, x.Length), 3f);
         float[] xy = _inProj.ApplyPooled(xs.AsSpan(0, x.Length), t);
         float[] xPart = BufPool.Rent(t * d);
         float[] yGate = BufPool.Rent(t * d);
