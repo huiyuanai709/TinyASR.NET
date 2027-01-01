@@ -143,8 +143,6 @@ public sealed class LiveTranscriber
         // Other language models are loaded on demand when that language is actually needed.
         // Desktop and browser both rely on the decompressed-model cache / IndexedDB so a
         // later switch does not pay for gzip decompression again.
-        if (_settled)
-            RetainOnlyCurrentModel();
         return _modelsDir;
     }
 
@@ -230,7 +228,6 @@ public sealed class LiveTranscriber
         _model = model;
         _modelFile = modelFile;
         _lang = langCode;
-        RetainOnlyCurrentModel();
         bool chars = model.Languages[model.ResolveLang(langCode)].Units == "char";
 
         const int maxSeg = 20 * Sr;
@@ -470,7 +467,6 @@ public sealed class LiveTranscriber
             Collect(_session!.Push(_audio.ToArray()), output);
         _audio.Clear();
         _defaultOutput = false;
-        RetainOnlyCurrentModel();
     }
 
     void Collect(List<AsrEvent> events, List<LiveEvent> output)

@@ -50,6 +50,36 @@ public class MemoryUnloadTests
         => AssertMaterialize(n: 5, k: 64, group: 32, isInt4: true);
 
     [Fact]
+    public void LiveTranscriber_Desktop_Keeps_Previously_Loaded_Languages()
+    {
+        string? root = RepoRoot();
+        Assert.NotNull(root);
+        LiveTranscriber.ClearSharedModelsForTests();
+
+        float[] zh = WavReader.ReadMono16k(Path.Combine(root!, "testdata", "zh16.wav"));
+        float[] en = WavReader.ReadMono16k(Path.Combine(root!, "testdata", "en16.wav"));
+
+        var liveZh = new LiveTranscriber(beam: 4) { Language = "zh" };
+        liveZh.Prepare();
+        liveZh.TranscribeFile(zh);
+        Assert.Equal(1, LiveTranscriber.SharedModelCount);
+
+        var liveEn = new LiveTranscriber(beam: 4) { Language = "en" };
+        liveEn.Prepare();
+        liveEn.TranscribeFile(en);
+        // Desktop keeps models that were already loaded so switching back does not reload them.
+        Assert.Equal(2, LiveTranscriber.SharedModelCount);
+
+        var liveZhAgain = new LiveTranscriber(beam: 4) { Language = "zh" };
+        liveZhAgain.Prepare();
+        var events = liveZhAgain.TranscribeFile(zh);
+        Assert.Equal(2, LiveTranscriber.SharedModelCount);
+        Assert.Contains(events, e => e.Text.Contains("不要问你的国家"));
+
+        LiveTranscriber.ClearSharedModelsForTests();
+    }
+
+    [Fact]
     public void LiveTranscriber_RetainOnlyCurrentModel_Drops_Other_Languages()
     {
         string? root = RepoRoot();
@@ -68,6 +98,9 @@ public class MemoryUnloadTests
         var liveEn = new LiveTranscriber(beam: 4) { Language = "en" };
         liveEn.Prepare();
         liveEn.TranscribeFile(en);
+        Assert.Equal(2, LiveTranscriber.SharedModelCount);
+        // Explicit release still drops models other than the current one.
+        liveEn.RetainOnlyCurrentModel();
         Assert.Equal(1, liveEn.LoadedModelCount);
         Assert.Equal(1, LiveTranscriber.SharedModelCount);
 
