@@ -339,6 +339,9 @@ self.addEventListener('message', async (e) => {
       case 'ping':
         reply(requestId, { result: { t: Date.now() } });
         break;
+      case 'language':
+        reply(requestId, { result: api.SetLanguage(data.language || 'auto') });
+        break;
       case 'prepare':
         await ensurePrepared();
         reply(requestId, { result: { ok: true } });

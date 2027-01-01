@@ -104,7 +104,7 @@ public sealed class TzfArchive
 
     public static TzfArchive Load(string path)
     {
-        byte[] bytes = File.ReadAllBytes(path);
+        byte[] bytes = TinyAsr.IO.DecompressedModelCache.ReadFile(path);
         if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
             return LoadGzip(bytes);
         return Parse(bytes);

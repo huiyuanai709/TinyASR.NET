@@ -188,7 +188,7 @@ public static class ModelStore
         if (!OperatingSystem.IsBrowser())
         {
             string? existing = FindExisting(fileName);
-            if (existing is not null) return File.ReadAllBytes(existing);
+            if (existing is not null) return TinyAsr.IO.DecompressedModelCache.ReadFile(existing);
         }
 
         byte[]? cached = ByteCache?.TryGet(fileName);
@@ -200,7 +200,7 @@ public static class ModelStore
             if (!OperatingSystem.IsBrowser())
             {
                 string? existing = FindExisting(fileName);
-                if (existing is not null) return File.ReadAllBytes(existing);
+                if (existing is not null) return TinyAsr.IO.DecompressedModelCache.ReadFile(existing);
             }
 
             cached = ByteCache?.TryGet(fileName);
@@ -224,7 +224,8 @@ public static class ModelStore
                 catch (Exception) { /* filesystem cache is best-effort when ByteCache already holds the bytes */ }
             }
 
-            return data;
+            // Desktop: hand back decompressed bytes from the local decompressed-model cache.
+            return OperatingSystem.IsBrowser() ? data : TinyAsr.IO.DecompressedModelCache.Decompress(fileName, data);
         }
     }
 

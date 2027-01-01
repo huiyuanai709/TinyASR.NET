@@ -15,6 +15,23 @@ partial class TinyAsrApi
     static LiveTranscriber? _live;
     static readonly TranscriptDocument Doc = new();
     static readonly object Gate = new();
+    // "auto" (default) detects the language with tinylid; zh / en / yue / ja select a model directly.
+    static string _language = "auto";
+
+    static LiveTranscriber NewLive() => new() { DownloadProgress = ReportDownload, Language = _language };
+
+    /// <summary>Selects the recognition language: "auto" or a supported language code. Returns the normalized value.</summary>
+    [JSExport]
+    public static string SetLanguage(string? language)
+    {
+        lock (Gate)
+        {
+            string lang = string.IsNullOrWhiteSpace(language) ? "auto" : language.Trim().ToLowerInvariant();
+            if (lang != "auto" && !ModelAutoSelect.TryMapLanguage(lang, out _, out _)) lang = "auto";
+            _language = lang;
+            return _language;
+        }
+    }
 
     [JSExport]
     public static void SetCacheImports()
@@ -33,7 +50,7 @@ partial class TinyAsrApi
         {
             ModelStore.ByteCache ??= new BrowserModelCache();
             ModelStore.BrowserDownloader ??= BrowserFetch.Download;
-            _live = new LiveTranscriber { DownloadProgress = ReportDownload };
+            _live = NewLive();
             string dir = _live.Prepare();
             Doc.Clear();
             Doc.StartRecording();
@@ -71,7 +88,7 @@ partial class TinyAsrApi
         {
             ModelStore.ByteCache ??= new BrowserModelCache();
             ModelStore.BrowserDownloader ??= BrowserFetch.Download;
-            _live = new LiveTranscriber { DownloadProgress = ReportDownload };
+            _live = NewLive();
             _live.Prepare();
             Doc.StartRecording();
             return Snapshot("listening");
@@ -86,7 +103,7 @@ partial class TinyAsrApi
             ModelStore.ByteCache ??= new BrowserModelCache();
             ModelStore.BrowserDownloader ??= BrowserFetch.Download;
             float[] audio = WavReader.ReadMono16k(wavBytes);
-            var live = new LiveTranscriber { DownloadProgress = ReportDownload };
+            var live = NewLive();
             Doc.StartRecording();
             List<LiveEvent> events = live.TranscribeFile(audio);
             Doc.KeepUncommittedPartial();
@@ -115,7 +132,7 @@ partial class TinyAsrApi
         if (_live is not null) return;
         ModelStore.ByteCache ??= new BrowserModelCache();
             ModelStore.BrowserDownloader ??= BrowserFetch.Download;
-        _live = new LiveTranscriber { DownloadProgress = ReportDownload };
+        _live = NewLive();
         _live.Prepare();
         Doc.StartRecording();
     }

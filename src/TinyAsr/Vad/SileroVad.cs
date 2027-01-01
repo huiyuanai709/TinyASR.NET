@@ -45,7 +45,7 @@ public sealed class SileroVad
 
     public static SileroVad Load(string path)
     {
-        byte[] bytes = File.ReadAllBytes(path);
+        byte[] bytes = TinyAsr.IO.DecompressedModelCache.ReadFile(path);
         if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
             return LoadGzip(bytes);
         return FromOnnx(bytes);

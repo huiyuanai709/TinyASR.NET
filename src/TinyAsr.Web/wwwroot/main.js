@@ -9,6 +9,7 @@ const clearBtn = document.getElementById('clearBtn');
 const fileInput = document.getElementById('file');
 const fileBtn = document.getElementById('fileBtn');
 const workerHrefEl = document.getElementById('worker-src');
+const langSel = document.getElementById('langSel');
 
 let worker = null;
 let ready = false;
@@ -28,6 +29,7 @@ function setBusy(busy, msg) {
   clearBtn.disabled = disabled && !outEl.textContent;
   fileInput.disabled = disabled || recording;
   fileBtn.classList.toggle('disabled', fileInput.disabled);
+  if (langSel) langSel.disabled = !ready || recording;
 }
 
 function uiProgress(fileName, received, total, stage, detail) {
@@ -240,6 +242,20 @@ async function stopRecording() {
   micBtn.textContent = '● Record';
   if (media) closeMic(media);
   media = null;
+}
+
+if (langSel) {
+  langSel.addEventListener('change', async () => {
+    try {
+      const chosen = await callWorker('language', { language: langSel.value });
+      langSel.value = chosen || 'auto';
+      statusEl.textContent = langSel.value === 'auto'
+        ? 'Language: Auto (detected automatically).'
+        : `Language: ${langSel.options[langSel.selectedIndex].text} (language detection skipped).`;
+    } catch (e) {
+      statusEl.textContent = 'Language change failed: ' + (e.message || e);
+    }
+  });
 }
 
 micBtn.addEventListener('click', async () => {

@@ -123,6 +123,21 @@ public static class ModelAutoSelect
         return path;
     }
 
+    /// <summary>
+    /// Builds the model choice for an explicitly selected language (zh, zh-Hans, en, es, it, pt, yue, ja, ...)
+    /// without running tinylid. Returns false for "auto", empty, or unsupported values.
+    /// </summary>
+    public static bool TrySelectLanguage(string? language, string modelsDirectory, out AutoModelChoice? choice)
+    {
+        choice = null;
+        if (string.IsNullOrWhiteSpace(language)) return false;
+        string lang = language.Trim().ToLowerInvariant();
+        if (lang == "auto") return false;
+        if (!TryMapLanguage(lang, out string modelFile, out string languageCode)) return false;
+        choice = new AutoModelChoice(lang, 1f, modelFile, languageCode, modelsDirectory);
+        return true;
+    }
+
     /// <summary>Detects the language of 16 kHz mono audio and selects the matching model.</summary>
     public static AutoModelChoice Detect(float[] audio, string? modelsDirectory = null)
     {
@@ -131,7 +146,36 @@ public static class ModelAutoSelect
         return Detect(lid, audio, dir);
     }
 
+    /// <summary>Length of the leading audio prefix tried first for automatic language detection.</summary>
+    public const int PrefixDetectSamples = 16000 * 2;
+
+    /// <summary>
+    /// Minimum tinylid probability for accepting the language detected on the leading prefix.
+    /// Below it, detection falls back to the full audio.
+    /// </summary>
+    public const float PrefixMinConfidence = 0.85f;
+
     public static AutoModelChoice Detect(LidModel lid, float[] audio, string modelsDirectory)
+    {
+        // Short prefix first: on the bundled zh/en/yue/ja samples the first 2 s is detected correctly
+        // with high confidence (1.5 s misdetects yue as zh), and it is much cheaper on longer audio.
+        if (audio.Length > PrefixDetectSamples + 1600)
+        {
+            try
+            {
+                AutoModelChoice prefix = DetectFull(lid, audio[..PrefixDetectSamples], modelsDirectory);
+                if (prefix.Confidence >= PrefixMinConfidence)
+                    return prefix;
+            }
+            catch (AutoModelException)
+            {
+                // Prefix inconclusive: use the full audio below.
+            }
+        }
+        return DetectFull(lid, audio, modelsDirectory);
+    }
+
+    static AutoModelChoice DetectFull(LidModel lid, float[] audio, string modelsDirectory)
     {
         if (audio.Length < 1600)
             throw new AutoModelException("Audio is too short to detect the language. Pass a model explicitly.");

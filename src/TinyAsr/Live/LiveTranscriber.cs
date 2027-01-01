@@ -54,6 +54,7 @@ public sealed class LiveTranscriber
     readonly List<IReadOnlyList<AsrWord>> _pieces = new();
     TinyAsr.Par.TinyPar? _para;
     Task? _preload;
+    bool _prepared;
 
     public AutoModelChoice? Choice { get; private set; }
     public string? DetectionError { get; private set; }
@@ -65,6 +66,15 @@ public sealed class LiveTranscriber
     public Action<ModelDownloadProgress>? DownloadProgress { get; set; }
 
     public LiveTranscriber(int beam = AsrModel.DefaultBeam) => _beam = beam;
+
+    /// <summary>
+    /// Explicitly selected language (zh, en, yue, ja, ...). Null, empty or "auto" keeps automatic
+    /// tinylid detection. When set to a supported language, tinylid is not loaded or run.
+    /// </summary>
+    public string? Language { get; set; }
+
+    bool TryExplicitChoice(string dir, out AutoModelChoice? choice)
+        => ModelAutoSelect.TrySelectLanguage(Language, dir, out choice);
 
     /// <summary>Loads tinylid, the VAD and the default model, downloading any that are missing.</summary>
     public string Prepare()
@@ -90,25 +100,47 @@ public sealed class LiveTranscriber
             cachedVad = SileroVad.LoadGzip(vadBytes);
             lock (SharedCacheLock) SharedVad = cachedVad;
         }
-        if (cachedLid is null)
+        bool explicitLanguage = TryExplicitChoice(_modelsDir, out AutoModelChoice? forced);
+        if (cachedLid is null && !explicitLanguage)
         {
             byte[] lidBytes = ModelStore.EnsureBytes(ModelAutoSelect.LidFile, DownloadProgress);
             cachedLid = LidModel.LoadGzip(lidBytes);
             lock (SharedCacheLock) SharedLid = cachedLid;
         }
-        if (cachedDefault is null)
+        string startFile = explicitLanguage ? forced!.ModelFile : DefaultModelFile;
+        if (startFile == DefaultModelFile)
         {
-            byte[] defaultBytes = ModelStore.EnsureBytes(DefaultModelFile, DownloadProgress);
-            cachedDefault = AsrModel.LoadGzip(defaultBytes);
-            lock (SharedCacheLock) SharedModels[DefaultModelFile] = cachedDefault;
+            if (cachedDefault is null)
+            {
+                byte[] defaultBytes = ModelStore.EnsureBytes(DefaultModelFile, DownloadProgress);
+                cachedDefault = AsrModel.LoadGzip(defaultBytes);
+                lock (SharedCacheLock) SharedModels[DefaultModelFile] = cachedDefault;
+            }
+        }
+        else
+        {
+            lock (SharedCacheLock) SharedModels.TryGetValue(startFile, out cachedDefault);
+            if (cachedDefault is null)
+            {
+                byte[] startBytes = ModelStore.EnsureBytes(startFile, DownloadProgress);
+                cachedDefault = AsrModel.LoadGzip(startBytes);
+                lock (SharedCacheLock) SharedModels[startFile] = cachedDefault;
+            }
         }
         _lid = cachedLid;
+        _prepared = true;
         _vad = cachedVad;
         _model = cachedDefault;
-        _modelFile = DefaultModelFile;
-        _lang = DefaultLanguage;
+        _modelFile = startFile;
+        _lang = explicitLanguage ? forced!.LanguageCode : DefaultLanguage;
+        if (explicitLanguage)
+        {
+            // The language is known: no detection, no model switch.
+            _settled = true;
+            Choice = forced;
+        }
         _session = new AsrSession(_model, _vad, _lang, _beam);
-        _loaded[DefaultModelFile] = _model;
+        _loaded[_modelFile] = _model;
         // Load other language models that are already present in the background so a language switch does not wait for a model load.
         // Models that are not present are not downloaded here; they are downloaded only if the detected language needs them.
         // Browser WASM has no real thread pool for this; models are loaded on demand when the language switches.
@@ -155,26 +187,34 @@ public sealed class LiveTranscriber
                 : ModelStore.CacheDirectory);
         _modelsDir = dir;
 
-        LidModel? lid;
-        lock (SharedCacheLock) lid = SharedLid;
-        if (lid is null)
-        {
-            byte[] lidBytes = ModelStore.EnsureBytes(ModelAutoSelect.LidFile, DownloadProgress);
-            lid = LidModel.LoadGzip(lidBytes);
-            lock (SharedCacheLock) SharedLid = lid;
-        }
-        _lid = lid;
-
         AutoModelChoice? choice = null;
         string? err = null;
-        try
+        if (TryExplicitChoice(dir, out AutoModelChoice? forced))
         {
-            choice = ModelAutoSelect.Detect(lid, audio, dir);
+            // Explicit language: skip tinylid entirely.
+            choice = forced;
         }
-        catch (AutoModelException ex)
+        else
         {
-            choice = BestEffort(lid, audio, dir);
-            if (choice is null) err = ex.Message;
+            LidModel? lid;
+            lock (SharedCacheLock) lid = SharedLid;
+            if (lid is null)
+            {
+                byte[] lidBytes = ModelStore.EnsureBytes(ModelAutoSelect.LidFile, DownloadProgress);
+                lid = LidModel.LoadGzip(lidBytes);
+                lock (SharedCacheLock) SharedLid = lid;
+            }
+            _lid = lid;
+
+            try
+            {
+                choice = ModelAutoSelect.Detect(lid, audio, dir);
+            }
+            catch (AutoModelException ex)
+            {
+                choice = BestEffort(lid, audio, dir);
+                if (choice is null) err = ex.Message;
+            }
         }
 
         string modelFile;
@@ -284,7 +324,7 @@ public sealed class LiveTranscriber
     {
         var output = new List<LiveEvent>();
         if (_finished || samples.IsEmpty) return output;
-        if (_lid is null) Prepare();
+        if (!_prepared) Prepare();
 
         if (!_settled)
             foreach (float s in samples) _audio.Add(s);
@@ -303,7 +343,7 @@ public sealed class LiveTranscriber
     {
         var output = new List<LiveEvent>();
         if (_finished) return output;
-        if (_lid is null) Prepare();
+        if (!_prepared) Prepare();
         if (!_settled)
         {
             if (_detection is null && _audio.Count > 0)

@@ -38,7 +38,7 @@ public sealed partial class LidModel
 
     public static LidModel Load(string path)
     {
-        byte[] bytes = File.ReadAllBytes(path);
+        byte[] bytes = TinyAsr.IO.DecompressedModelCache.ReadFile(path);
         if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
             return LoadGzip(bytes);
         return FromBytes(bytes);

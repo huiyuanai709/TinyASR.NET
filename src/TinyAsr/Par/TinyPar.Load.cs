@@ -52,7 +52,7 @@ public sealed partial class TinyPar
 
     public static TinyPar Load(string path)
     {
-        byte[] bytes = File.ReadAllBytes(path);
+        byte[] bytes = TinyAsr.IO.DecompressedModelCache.ReadFile(path);
         if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
             return LoadGzip(bytes);
         return FromBytes(bytes);

@@ -39,6 +39,13 @@ static void ReportDownload(ModelDownloadProgress p)
 
 static (string ModelPath, string Lang)? AutoSelect(string wavPath, string requestedLang)
 {
+    // An explicit, supported language selects the model directly and skips tinylid.
+    if (ModelAutoSelect.TrySelectLanguage(requestedLang, ModelAutoSelect.FindModelsDirectory() ?? ModelStore.CacheDirectory, out AutoModelChoice? forced) && forced is not null)
+    {
+        string forcedPath = ModelStore.Ensure(forced.ModelFile, ReportDownload);
+        Console.WriteLine($"selected language: {requestedLang} -> {forced.ModelFile}, lang={forced.LanguageCode}");
+        return (forcedPath, forced.LanguageCode);
+    }
     // tinylid comes from a local models/ folder, the cache, or a download.
     string lidPath = ModelStore.Ensure(ModelAutoSelect.LidFile, ReportDownload);
     string dir = Path.GetDirectoryName(lidPath)!;
