@@ -452,19 +452,18 @@ public sealed class LiveTranscriber
     void Collect(List<AsrEvent> events, List<LiveEvent> output)
     {
         bool chars = _model!.Languages[_model.ResolveLang(_lang)].Units == "char";
-        string sep = chars ? "" : " ";
         foreach (AsrEvent ev in events)
         {
             switch (ev)
             {
                 case CommitEvent c:
-                    string ct = Join(c.Words, sep);
+                    string ct = TranscriptDocument.RenderWords(c.Words, chars);
                     if (!_settled && ct.Length > 0) _defaultOutput = true;
                     if (ct.Any(char.IsLetterOrDigit)) _pieces.Add(c.Words);
                     output.Add(new LiveEvent(LiveEventKind.Commit, ct, CharUnits: chars));
                     break;
                 case PartialEvent p:
-                    string pt = Join(p.Open.Concat(p.Tail), sep);
+                    string pt = TranscriptDocument.RenderWords(p.Open.Concat(p.Tail), chars);
                     if (!_settled && pt.Length > 0) _defaultOutput = true;
                     output.Add(new LiveEvent(LiveEventKind.Partial, pt, CharUnits: chars));
                     break;
@@ -499,17 +498,6 @@ public sealed class LiveTranscriber
         {
             // Paragraph formatting is optional; keep the joined text if tinypar cannot be loaded.
         }
-    }
-
-    static string Join(IEnumerable<AsrWord> words, string sep)
-    {
-        var sb = new System.Text.StringBuilder();
-        foreach (AsrWord w in words)
-        {
-            if (sb.Length > 0 && !w.Join) sb.Append(sep);
-            sb.Append(w.Text);
-        }
-        return sb.ToString();
     }
 
     static bool HasSpeech(List<float> audio)

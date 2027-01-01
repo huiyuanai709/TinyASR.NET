@@ -106,12 +106,12 @@ if (positional[0] == "--session")
             switch (ev)
             {
                 case CommitEvent c:
-                    Console.WriteLine("commit: " + string.Join(model.Languages[model.ResolveLang(lang)].Units == "char" ? "" : " ", c.Words.Select(w => w.Text)));
+                    Console.WriteLine("commit: " + TinyAsr.Live.TranscriptDocument.RenderWords(c.Words, model.Languages[model.ResolveLang(lang)].Units == "char"));
                     break;
                 case PartialEvent p:
                     var words = p.Open.Concat(p.Tail).ToList();
                     if (words.Count == 0) { Console.WriteLine("partial:"); break; }
-                    Console.WriteLine("partial: " + string.Join(model.Languages[model.ResolveLang(lang)].Units == "char" ? "" : " ", words.Select(w => w.Text)));
+                    Console.WriteLine("partial: " + TinyAsr.Live.TranscriptDocument.RenderWords(words, model.Languages[model.ResolveLang(lang)].Units == "char"));
                     break;
             }
         }

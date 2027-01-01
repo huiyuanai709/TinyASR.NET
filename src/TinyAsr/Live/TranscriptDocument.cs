@@ -207,6 +207,11 @@ public sealed class TranscriptDocument
         (c >= '\u2E80' && c <= '\u9FFF') || (c >= '\uF900' && c <= '\uFAFF') || (c >= '\uFF00' && c <= '\uFFEF')
         || (c >= '\u3040' && c <= '\u30FF') || (c >= '\uAC00' && c <= '\uD7AF');
 
+    /// <summary>Character-based languages still separate Latin words and numbers at model word boundaries.</summary>
+    internal static bool NeedsCharUnitSpace(char prev, char next)
+        => !IsCjk(prev) && !IsCjk(next) && !char.IsWhiteSpace(prev) && !char.IsWhiteSpace(next)
+           && !IsClosingPunctuation(next) && prev is not ('(' or '[' or '“');
+
     /// <summary>Renders tinypar output words, keeping spaces in word-spaced languages and the line breaks tinypar inserted.</summary>
     public static string RenderWords(IEnumerable<AsrWord> words, bool charUnits)
     {
@@ -222,8 +227,11 @@ public sealed class TranscriptDocument
                 continue;
             }
             if (w.Text.Length == 0) continue;
-            if (!atLineStart && sb.Length > 0 && !w.Join && !charUnits) sb.Append(' ');
-            else if (!atLineStart && sb.Length > 0 && !w.Join && charUnits && !IsCjk(sb[^1]) && !IsCjk(w.Text[0])) sb.Append(' ');
+            if (!atLineStart && sb.Length > 0 && !w.Join)
+            {
+                if (!charUnits) sb.Append(' ');
+                else if (NeedsCharUnitSpace(sb[^1], w.Text[0])) sb.Append(' ');
+            }
             sb.Append(w.Text);
             atLineStart = false;
         }

@@ -1,6 +1,7 @@
 using System.Text;
 using TinyAsr.Audio;
 using TinyAsr.Context;
+using TinyAsr.Live;
 using TinyAsr.Par;
 
 namespace TinyAsr.Model;
@@ -80,7 +81,7 @@ public sealed partial class AsrModel
     }
 
     public string FormatParagraphs(TinyPar para, IEnumerable<IEnumerable<AsrWord>> pieces, string lang)
-        => string.Concat(para.FormatAll(pieces, lang).Select(w => w.Text));
+        => TranscriptDocument.RenderWords(para.FormatAll(pieces, lang), Languages[ResolveLang(lang)].Units == "char");
 
     public string Transcribe(float[] audio, string lang = "", int beam = DefaultBeam, ContextGraph? ctx = null)
     {
@@ -95,21 +96,27 @@ public sealed partial class AsrModel
     {
         var sb = new StringBuilder();
         bool first = true;
+        bool pendingCharBoundary = false;
         string units = Languages[lang].Units;
         foreach (AsrToken tok in toks)
         {
             if (tok.Id == 0 || tok.Id == EouTokenId || tok.Id >= (uint)Pieces.Count) continue;
             string piece = Pieces[(int)tok.Id];
             if (piece.Length >= 2 && piece[0] == '<' && piece[^1] == '>') continue;
+            ReadOnlySpan<char> text = piece.AsSpan();
             if (piece.Length > 0 && piece[0] == '▁')
             {
                 if (!first && units != "char") sb.Append(' ');
-                sb.Append(piece.AsSpan(1));
+                if (units == "char") pendingCharBoundary = true;
+                text = text[1..];
             }
-            else
+            // A standalone boundary marker applies to the next non-empty piece.
+            if (pendingCharBoundary && text.Length > 0)
             {
-                sb.Append(piece);
+                if (sb.Length > 0 && TranscriptDocument.NeedsCharUnitSpace(sb[^1], text[0])) sb.Append(' ');
+                pendingCharBoundary = false;
             }
+            sb.Append(text);
             first = false;
         }
         return sb.ToString().Trim();
