@@ -28,6 +28,23 @@ Remaining gaps:
 - Direct INT4 matmul without expanding codes to int8 panels (still dequant-to-float per panel)
 - Bit-exact Zapformer encoder parity on every frame (small FP drift vs Rust; transcripts match)
 
+
+## Web demo (GitHub Pages)
+
+A browser build of the same managed TinyAsr library runs entirely in the page via .NET WebAssembly:
+
+- Live site: https://huiyuanai709.github.io/TinyASR.NET/
+- Source: [`src/TinyAsr.Web`](src/TinyAsr.Web)
+- Audio stays on the device. Missing models are downloaded on first use and cached in IndexedDB (same files as the desktop apps).
+- Microphone recording and local audio file transcription are supported.
+- CI workflow: [`.github/workflows/github-pages.yml`](.github/workflows/github-pages.yml)
+
+```bash
+dotnet workload install wasm-tools
+dotnet publish src/TinyAsr.Web/TinyAsr.Web.csproj -c Release -o artifacts/web
+# serve artifacts/web/wwwroot with any static file server
+```
+
 ## Models
 
 The compressed models are committed in [`models/`](models/). Native AOT packages do **not** include them; the programs download the models they need on first use and cache them.

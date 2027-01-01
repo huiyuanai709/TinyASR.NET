@@ -12,6 +12,16 @@ namespace TinyAsr.Model;
 public readonly record struct ModelDownloadProgress(string FileName, long Received, long? Total, string Stage, string Detail);
 
 /// <summary>
+/// Optional byte cache for environments without a writable filesystem (browser IndexedDB / Cache Storage).
+/// Set <see cref="ModelStore.ByteCache"/> before calling <see cref="ModelStore.EnsureBytes"/>.
+/// </summary>
+public interface IModelByteCache
+{
+    byte[]? TryGet(string fileName);
+    void Set(string fileName, byte[] data);
+}
+
+/// <summary>
 /// Locates model files and downloads missing ones on demand, like the upstream tinyasr web demo.
 /// A file is taken from a local models/ directory (next to the executable or its parents, then the
 /// current directory or its parents) when present, then from the per-user cache, and otherwise
@@ -45,6 +55,18 @@ public static class ModelStore
     static readonly HttpClient Http = CreateClient();
     static readonly ConcurrentDictionary<string, object> Locks = new(StringComparer.Ordinal);
 
+    /// <summary>Pluggable byte cache used by <see cref="EnsureBytes"/> (browser IndexedDB, tests, etc.).</summary>
+    public static IModelByteCache? ByteCache { get; set; }
+
+    /// <summary>
+    /// Browser-only downloader. .NET HttpClient synchronous sends are not supported on
+    /// browser-wasm, so the web app supplies a JS fetch/XHR implementation that returns the response body.
+    /// </summary>
+    public static Func<string, byte[]>? BrowserDownloader { get; set; }
+
+    /// <summary>Optional same-origin base URL (e.g. https://host/app/models/) tried first in the browser.</summary>
+    public static string? BrowserSameOriginModelsBase { get; set; }
+
     static HttpClient CreateClient()
     {
         var c = new HttpClient { Timeout = TimeSpan.FromMinutes(15) };
@@ -62,6 +84,12 @@ public static class ModelStore
     {
         get
         {
+            // Browser WASM has no durable filesystem path; EnsureBytes uses ByteCache instead.
+            if (OperatingSystem.IsBrowser())
+            {
+                string? browserEnv = Environment.GetEnvironmentVariable(CacheEnvironmentVariable);
+                return string.IsNullOrWhiteSpace(browserEnv) ? "/tinyasr-cache" : browserEnv.Trim();
+            }
             string? env = Environment.GetEnvironmentVariable(CacheEnvironmentVariable);
             if (!string.IsNullOrWhiteSpace(env)) return Path.GetFullPath(env);
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -135,6 +163,9 @@ public static class ModelStore
     /// </summary>
     public static string Ensure(string fileName, Action<ModelDownloadProgress>? progress = null)
     {
+        if (OperatingSystem.IsBrowser())
+            throw new InvalidOperationException("ModelStore.Ensure is not available in the browser; use EnsureBytes.");
+
         string? existing = FindExisting(fileName);
         if (existing is not null) return existing;
 
@@ -144,6 +175,73 @@ public static class ModelStore
             if (existing is not null) return existing;
             return Download(fileName, progress);
         }
+    }
+
+    /// <summary>
+    /// Returns model file bytes from a local models/ folder, the filesystem cache, <see cref="ByteCache"/>,
+    /// or a download. Preferred entry point for browser WASM and for callers that load models from memory.
+    /// </summary>
+    public static byte[] EnsureBytes(string fileName, Action<ModelDownloadProgress>? progress = null)
+    {
+        ValidateFileName(fileName);
+
+        if (!OperatingSystem.IsBrowser())
+        {
+            string? existing = FindExisting(fileName);
+            if (existing is not null) return File.ReadAllBytes(existing);
+        }
+
+        byte[]? cached = ByteCache?.TryGet(fileName);
+        if (cached is { Length: > 0 } && BytesHashMatches(cached, fileName))
+            return cached;
+
+        lock (Locks.GetOrAdd(fileName, _ => new object()))
+        {
+            if (!OperatingSystem.IsBrowser())
+            {
+                string? existing = FindExisting(fileName);
+                if (existing is not null) return File.ReadAllBytes(existing);
+            }
+
+            cached = ByteCache?.TryGet(fileName);
+            if (cached is { Length: > 0 } && BytesHashMatches(cached, fileName))
+                return cached;
+
+            byte[] data = DownloadBytes(fileName, progress);
+            try { ByteCache?.Set(fileName, data); }
+            catch (Exception) { /* cache is best-effort */ }
+
+            if (!OperatingSystem.IsBrowser())
+            {
+                try
+                {
+                    string cache = CacheDirectory;
+                    Directory.CreateDirectory(cache);
+                    string destination = Path.Combine(cache, fileName);
+                    if (!File.Exists(destination))
+                        File.WriteAllBytes(destination, data);
+                }
+                catch (Exception) { /* filesystem cache is best-effort when ByteCache already holds the bytes */ }
+            }
+
+            return data;
+        }
+    }
+
+    static void ValidateFileName(string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)
+            || fileName.Contains('/')
+            || fileName.Contains((char)92)
+            || fileName.Contains(':')
+            || fileName.Contains("..", StringComparison.Ordinal))
+            throw new ArgumentException("Invalid model file name.", nameof(fileName));
+    }
+
+    static bool BytesHashMatches(byte[] data, string fileName)
+    {
+        if (!Sha256.TryGetValue(fileName, out string? expected)) return true;
+        return string.Equals(Convert.ToHexStringLower(SHA256.HashData(data)), expected, StringComparison.OrdinalIgnoreCase);
     }
 
     static bool CacheIsValid(string path, string fileName)
@@ -161,6 +259,85 @@ public static class ModelStore
     {
         using FileStream fs = File.OpenRead(path);
         return Convert.ToHexStringLower(SHA256.HashData(fs));
+    }
+
+    static byte[] DownloadBytes(string fileName, Action<ModelDownloadProgress>? progress)
+    {
+        var errors = new List<string>();
+        List<string> bases = DownloadBases.ToList();
+        if (OperatingSystem.IsBrowser()
+            && !string.IsNullOrWhiteSpace(BrowserSameOriginModelsBase))
+            bases.Insert(0, BrowserSameOriginModelsBase.TrimEnd('/') + "/");
+
+        foreach (string b in bases)
+        {
+            string url = b + fileName;
+            try
+            {
+                progress?.Invoke(new ModelDownloadProgress(fileName, 0, null, "start", url));
+                byte[] data;
+                string hash;
+                if (OperatingSystem.IsBrowser())
+                {
+                    Func<string, byte[]> dl = BrowserDownloader
+                        ?? throw new PlatformNotSupportedException(
+                            "Set ModelStore.BrowserDownloader to fetch models in the browser (HttpClient sync is unsupported on browser-wasm).");
+                    data = dl(url);
+                    if (data.Length == 0) throw new InvalidDataException("empty response");
+                    hash = Convert.ToHexStringLower(SHA256.HashData(data));
+                    progress?.Invoke(new ModelDownloadProgress(fileName, data.Length, data.Length, "progress", url));
+                }
+                else
+                {
+                    (data, hash) = FetchBytes(url, fileName, progress);
+                }
+                if (Sha256.TryGetValue(fileName, out string? expected) && !string.Equals(hash, expected, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"SHA-256 mismatch (got {hash}, expected {expected})");
+                progress?.Invoke(new ModelDownloadProgress(fileName, data.Length, data.Length, "done", url));
+                return data;
+            }
+            catch (Exception ex)
+            {
+                string msg = ex is TaskCanceledException ? "timed out" : ex.Message;
+                errors.Add($"{url}: {msg}");
+                progress?.Invoke(new ModelDownloadProgress(fileName, 0, null, "failed", $"{url}: {msg}"));
+            }
+        }
+
+        throw new AutoModelException(
+            $"Model {fileName} was not found locally and could not be downloaded. "
+            + string.Join("; ", errors)
+            + $". Connect to the internet and try again, or provide {fileName} through the local models/ folder or the model byte cache.");
+    }
+
+    static (byte[] Data, string Hash) FetchBytes(string url, string fileName, Action<ModelDownloadProgress>? progress)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        using HttpResponseMessage response = Http.Send(request, HttpCompletionOption.ResponseHeadersRead);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"HTTP {(int)response.StatusCode}");
+        long? total = response.Content.Headers.ContentLength;
+        using Stream input = response.Content.ReadAsStream();
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var outMs = new MemoryStream();
+        byte[] buffer = new byte[128 * 1024];
+        long received = 0;
+        long lastReport = 0;
+        int n;
+        while ((n = input.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            outMs.Write(buffer, 0, n);
+            sha.AppendData(buffer, 0, n);
+            received += n;
+            if (progress is not null && received - lastReport >= 1024 * 1024)
+            {
+                lastReport = received;
+                progress(new ModelDownloadProgress(fileName, received, total, "progress", url));
+            }
+        }
+        if (received == 0) throw new InvalidDataException("empty response");
+        if (total is long t && t != received) throw new InvalidDataException($"incomplete download ({received} of {t} bytes)");
+        return (outMs.ToArray(), Convert.ToHexStringLower(sha.GetHashAndReset()));
     }
 
     static string Download(string fileName, Action<ModelDownloadProgress>? progress)

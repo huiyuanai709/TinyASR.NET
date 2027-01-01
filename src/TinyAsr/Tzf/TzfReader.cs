@@ -106,13 +106,21 @@ public sealed class TzfArchive
     {
         byte[] bytes = File.ReadAllBytes(path);
         if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
-        {
-            using var ms = new MemoryStream(bytes);
-            using var gz = new GZipStream(ms, CompressionMode.Decompress);
-            using var outMs = new MemoryStream();
-            gz.CopyTo(outMs);
-            bytes = outMs.ToArray();
-        }
+            return LoadGzip(bytes);
+        return Parse(bytes);
+    }
+
+    /// <summary>Loads a gzip-compressed TZF archive from memory (browser / download cache).</summary>
+    public static TzfArchive LoadGzip(ReadOnlySpan<byte> gzipBytes)
+    {
+        byte[] bytes = TinyAsr.IO.GzipBytes.Decompress(gzipBytes);
+        return Parse(bytes);
+    }
+
+    /// <summary>Loads raw or gzip TZF bytes. Gzip is detected by the 1F 8B magic.</summary>
+    public static TzfArchive LoadBytes(ReadOnlySpan<byte> data)
+    {
+        byte[] bytes = TinyAsr.IO.GzipBytes.DecompressIfGzip(data);
         return Parse(bytes);
     }
 

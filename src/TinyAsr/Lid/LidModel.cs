@@ -40,15 +40,13 @@ public sealed partial class LidModel
     {
         byte[] bytes = File.ReadAllBytes(path);
         if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
-        {
-            using var ms = new MemoryStream(bytes);
-            using var gz = new GZipStream(ms, CompressionMode.Decompress);
-            using var outMs = new MemoryStream();
-            gz.CopyTo(outMs);
-            bytes = outMs.ToArray();
-        }
+            return LoadGzip(bytes);
         return FromBytes(bytes);
     }
+
+    /// <summary>Loads a gzip-compressed tinylid model from memory.</summary>
+    public static LidModel LoadGzip(ReadOnlySpan<byte> gzipBytes)
+        => FromBytes(TinyAsr.IO.GzipBytes.Decompress(gzipBytes));
 
     public static LidModel FromBytes(ReadOnlySpan<byte> buf)
     {

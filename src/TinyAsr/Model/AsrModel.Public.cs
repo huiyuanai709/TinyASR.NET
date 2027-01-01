@@ -34,6 +34,12 @@ public sealed partial class AsrModel
 
     public static AsrModel Load(string path) => FromArchive(Tzf.TzfArchive.Load(path));
 
+    /// <summary>Loads a gzip-compressed TZF model from memory.</summary>
+    public static AsrModel LoadGzip(ReadOnlySpan<byte> gzipBytes) => FromArchive(Tzf.TzfArchive.LoadGzip(gzipBytes));
+
+    /// <summary>Loads raw or gzip TZF model bytes.</summary>
+    public static AsrModel LoadBytes(ReadOnlySpan<byte> data) => FromArchive(Tzf.TzfArchive.LoadBytes(data));
+
     public int ResolveLang(string lang)
     {
         if (string.IsNullOrWhiteSpace(lang)) return 0;
@@ -63,6 +69,13 @@ public sealed partial class AsrModel
     public static TinyPar? TryLoadParagraphModel(string path)
     {
         try { return TinyPar.Load(path); }
+        catch { return null; }
+    }
+
+    /// <summary>Loads a gzip tinypar model from memory; returns null on failure.</summary>
+    public static TinyPar? TryLoadParagraphModelBytes(ReadOnlySpan<byte> gzipBytes)
+    {
+        try { return TinyPar.LoadGzip(gzipBytes); }
         catch { return null; }
     }
 

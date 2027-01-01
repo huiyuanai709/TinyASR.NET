@@ -54,15 +54,13 @@ public sealed partial class TinyPar
     {
         byte[] bytes = File.ReadAllBytes(path);
         if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
-        {
-            using var ms = new MemoryStream(bytes);
-            using var gz = new GZipStream(ms, CompressionMode.Decompress);
-            using var outMs = new MemoryStream();
-            gz.CopyTo(outMs);
-            bytes = outMs.ToArray();
-        }
+            return LoadGzip(bytes);
         return FromBytes(bytes);
     }
+
+    /// <summary>Loads a gzip-compressed tinypar model from memory.</summary>
+    public static TinyPar LoadGzip(ReadOnlySpan<byte> gzipBytes)
+        => FromBytes(TinyAsr.IO.GzipBytes.Decompress(gzipBytes));
 
     public static TinyPar FromBytes(ReadOnlySpan<byte> data)
     {

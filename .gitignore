@@ -23,3 +23,5 @@ models-link
 !models/silero_vad.onnx.gz
 !models/tinylid.bin.gz
 !models/tinypar.tpar.gz
+
+*.tgz

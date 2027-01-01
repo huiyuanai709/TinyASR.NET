@@ -1,0 +1,53 @@
+name: GitHub Pages
+
+# Builds the TinyAsr.Web (.NET browser-wasm) app and deploys it to GitHub Pages.
+# Site: https://huiyuanai709.github.io/TinyASR.NET/
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build web
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Install wasm-tools workload
+        run: dotnet workload install wasm-tools --skip-manifest-update
+
+      - name: Publish TinyAsr.Web
+        run: |
+          dotnet publish src/TinyAsr.Web/TinyAsr.Web.csproj -c Release -o "${{ github.workspace }}/artifacts/web" -p:WasmBaseHref="/TinyASR.NET/"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: artifacts/web/wwwroot
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
