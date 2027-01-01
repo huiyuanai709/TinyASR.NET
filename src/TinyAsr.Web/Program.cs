@@ -42,14 +42,12 @@ partial class TinyAsrApi
     }
 
     [JSExport]
-    public static string PushAudio(double[] samples)
+    public static string PushAudio(float[] samples)
     {
         lock (Gate)
         {
             EnsureLive();
-            float[] f = new float[samples.Length];
-            for (int i = 0; i < samples.Length; i++) f[i] = (float)samples[i];
-            return Apply(_live!.Push(f));
+            return Apply(_live!.Push(samples));
         }
     }
 

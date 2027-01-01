@@ -31,7 +31,7 @@ Remaining gaps:
 
 ## Web demo (GitHub Pages)
 
-A browser build of the same managed TinyAsr library runs entirely in the page via .NET WebAssembly:
+A browser build of the same managed TinyAsr library runs in a Web Worker via .NET WebAssembly (microphone capture uses an AudioWorklet, matching the upstream tinyasr web demo):
 
 - Live site: https://huiyuanai709.github.io/TinyASR.NET/
 - Source: [`src/TinyAsr.Web`](src/TinyAsr.Web)

@@ -1,108 +1,4 @@
-import { dotnet } from './_framework/dotnet.js'
-
-const DB_NAME = 'tinyasr-net-models';
-const DB_STORE = 'models';
-const memCache = new Map();
-
-function openDb() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE);
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function hydrateCache() {
-  try {
-    const db = await openDb();
-    const tx = db.transaction(DB_STORE, 'readonly');
-    const store = tx.objectStore(DB_STORE);
-    const keys = await new Promise((resolve, reject) => {
-      const r = store.getAllKeys();
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-    for (const key of keys) {
-      const value = await new Promise((resolve, reject) => {
-        const r = store.get(key);
-        r.onsuccess = () => resolve(r.result);
-        r.onerror = () => reject(r.error);
-      });
-      if (value instanceof ArrayBuffer) memCache.set(key, new Uint8Array(value));
-      else if (value instanceof Uint8Array) memCache.set(key, value);
-    }
-    db.close();
-  } catch (e) {
-    console.warn('model cache hydrate failed', e);
-  }
-}
-
-function persistCache(fileName, bytes) {
-  openDb().then(db => {
-    const tx = db.transaction(DB_STORE, 'readwrite');
-    tx.objectStore(DB_STORE).put(bytes.slice().buffer, fileName);
-    tx.oncomplete = () => db.close();
-    tx.onerror = () => db.close();
-  }).catch(() => {});
-}
-
-const { setModuleImports, getAssemblyExports, getConfig } = await dotnet
-  .withDiagnosticTracing(false)
-  .create();
-
-setModuleImports('main.js', {
-  tinyasr: {
-    notifyDownload: (fileName, received, total, stage, detail) => {
-      const dl = document.getElementById('dl');
-      const text = document.getElementById('dlText');
-      const bar = document.getElementById('dlBar');
-      if (stage === 'start' || stage === 'progress') {
-        dl.classList.add('show');
-        if (total > 0) {
-          bar.max = total;
-          bar.value = received;
-          text.textContent = `Downloading ${fileName}: ${(received / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`;
-        } else {
-          bar.removeAttribute('value');
-          text.textContent = `Downloading ${fileName}…`;
-        }
-      } else if (stage === 'done') {
-        text.textContent = `Downloaded ${fileName}`;
-        setTimeout(() => dl.classList.remove('show'), 800);
-      } else if (stage === 'failed') {
-        text.textContent = `Download failed: ${detail}`;
-      }
-    },
-    cacheGet: (fileName) => {
-      const v = memCache.get(fileName);
-      return v ? v : new Uint8Array(0);
-    },
-    cacheSet: (fileName, data) => {
-      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-      memCache.set(fileName, bytes);
-      persistCache(fileName, bytes);
-    },
-    fetch: (url) => {
-      // Sync XHR from a document cannot use responseType=arraybuffer; decode as binary string.
-      const xhr = new XMLHttpRequest();
-      xhr.open('GET', url, false);
-      xhr.overrideMimeType('text/plain; charset=x-user-defined');
-      xhr.send(null);
-      if (xhr.status < 200 || xhr.status >= 300) {
-        throw new Error('HTTP ' + xhr.status);
-      }
-      const text = xhr.responseText;
-      const bytes = new Uint8Array(text.length);
-      for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 0xff;
-      return bytes;
-    },
-    sameOriginModelsBase: () => new URL('models/', window.location.href).href
-  }
-});
+// UI thread: microphone capture + worker client. Recognition runs in worker.js.
 
 const statusEl = document.getElementById('status');
 const lidEl = document.getElementById('lid');
@@ -112,17 +8,19 @@ const micFab = document.getElementById('micFab');
 const clearBtn = document.getElementById('clearBtn');
 const fileInput = document.getElementById('file');
 const fileBtn = document.getElementById('fileBtn');
+const workerHrefEl = document.getElementById('worker-src');
 
-let api = null;
+let worker = null;
+let ready = false;
 let recording = false;
-let mediaStream = null;
-let audioContext = null;
-let processor = null;
-let source = null;
+let media = null; // { stream, ctx, node }
+let requestId = 0;
+const pending = new Map();
+let audioChain = Promise.resolve();
 
 function setBusy(busy, msg) {
-  statusEl.textContent = msg || statusEl.textContent;
-  const disabled = busy || !api;
+  if (msg) statusEl.textContent = msg;
+  const disabled = busy || !ready;
   if (!recording) {
     micBtn.disabled = disabled;
     micFab.disabled = disabled;
@@ -130,6 +28,28 @@ function setBusy(busy, msg) {
   clearBtn.disabled = disabled && !outEl.textContent;
   fileInput.disabled = disabled || recording;
   fileBtn.classList.toggle('disabled', fileInput.disabled);
+}
+
+function uiProgress(fileName, received, total, stage, detail) {
+  const dl = document.getElementById('dl');
+  const text = document.getElementById('dlText');
+  const bar = document.getElementById('dlBar');
+  if (stage === 'start' || stage === 'progress') {
+    dl.classList.add('show');
+    if (total > 0) {
+      bar.max = total;
+      bar.value = received;
+      text.textContent = `Downloading ${fileName}: ${(received / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`;
+    } else {
+      bar.removeAttribute('value');
+      text.textContent = `Downloading ${fileName}…`;
+    }
+  } else if (stage === 'done') {
+    text.textContent = `Downloaded ${fileName}`;
+    setTimeout(() => dl.classList.remove('show'), 800);
+  } else if (stage === 'failed') {
+    text.textContent = `Download failed: ${detail}`;
+  }
 }
 
 function renderSnapshot(json) {
@@ -159,120 +79,144 @@ function renderSnapshot(json) {
   return snap;
 }
 
-const MODEL_BASES = [
-  () => new URL('models/', window.location.href).href,
-  'https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/',
-  'https://raw.githubusercontent.com/huiyuanai709/TinyASR.NET/main/models/',
-  'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/',
-];
+function callWorker(command, payload = {}, transfer = []) {
+  const id = ++requestId;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    worker.postMessage(Object.assign({ command, requestId: id }, payload), transfer);
+  });
+}
 
-async function asyncFetchModel(fileName, onProgress) {
-  if (memCache.has(fileName) && memCache.get(fileName).length > 0) return memCache.get(fileName);
-  let lastErr = null;
-  for (const base of MODEL_BASES) {
-    const root = typeof base === 'function' ? base() : base;
-    const url = root + fileName;
-    try {
-      onProgress && onProgress(fileName, 0, null, 'start', url);
-      const res = await fetch(url);
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const total = Number(res.headers.get('content-length')) || null;
-      if (!res.body || !res.body.getReader) {
-        const buf = new Uint8Array(await res.arrayBuffer());
-        onProgress && onProgress(fileName, buf.length, total, 'done', url);
-        memCache.set(fileName, buf);
-        persistCache(fileName, buf);
-        return buf;
+function resolveDotnetJsUrl() {
+  const dotnetJsUrl = new URL('_framework/dotnet.js', document.baseURI).href;
+  return import.meta.resolve?.(dotnetJsUrl) ?? dotnetJsUrl;
+}
+
+function resolveWorkerUrl() {
+  if (workerHrefEl && workerHrefEl.href) return workerHrefEl.href;
+  return new URL('worker.js', document.baseURI).href;
+}
+
+async function startWorker() {
+  statusEl.textContent = 'Starting recognition worker…';
+  const workerUrl = resolveWorkerUrl();
+  worker = new Worker(workerUrl, { type: 'module' });
+
+  const readyPromise = new Promise((resolve, reject) => {
+    const onMessage = (e) => {
+      const data = e.data || {};
+      if (data.type === 'ready') {
+        worker.removeEventListener('message', onMessage);
+        data.error ? reject(new Error(data.error)) : resolve();
       }
-      const reader = res.body.getReader();
-      const chunks = [];
-      let received = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        received += value.length;
-        onProgress && onProgress(fileName, received, total, 'progress', url);
+    };
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', (e) => reject(new Error(e.message || 'Worker error')));
+  });
+
+  worker.addEventListener('message', (e) => {
+    const data = e.data || {};
+    if (data.type === 'download') {
+      uiProgress(data.fileName, data.received, data.total, data.stage, data.detail);
+      return;
+    }
+    if (data.type === 'result') {
+      const p = pending.get(data.requestId);
+      if (!p) return;
+      pending.delete(data.requestId);
+      if (data.error) p.reject(new Error(data.error));
+      else p.resolve(data.result);
+    }
+  });
+
+  worker.postMessage({
+    type: 'init',
+    dotnetJsUrl: resolveDotnetJsUrl(),
+    pageOrigin: document.baseURI,
+  });
+
+  await readyPromise;
+  ready = true;
+  window.__tinyAsrWorker = worker;
+}
+
+// Official-style AudioWorklet: capture at device rate, resample to 16 kHz, emit 40 ms (640 sample) chunks.
+const WORKLET_SRC = `class P extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.r = sampleRate / 16000;
+    this.t = 0;
+    this.p = 0;
+    this.q = 0;
+    this.o = [];
+  }
+  process(i) {
+    const c = i[0] && i[0][0];
+    if (!c) return true;
+    const r = this.r, n = c.length, x = new Float32Array(n);
+    for (let j = 0; j < n; j++) {
+      const a = j > 0 ? c[j - 1] : this.p, b = c[j], d = j + 1 < n ? c[j + 1] : c[j];
+      x[j] = r >= 2 ? (a + b + d) / 3 : b;
+    }
+    let t = this.t;
+    while (t < n - 1) {
+      const k = Math.floor(t), f = t - k;
+      const a = k < 0 ? this.q : x[k];
+      this.o.push(a + (x[k + 1] - a) * f);
+      t += r;
+    }
+    this.t = t - n;
+    this.p = c[n - 1];
+    this.q = x[n - 1];
+    if (this.o.length >= 640) {
+      const o = Float32Array.from(this.o);
+      this.o = [];
+      this.port.postMessage(o, [o.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('tinyasr-capture', P);`;
+
+async function openMic() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const ctx = new AudioContext();
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'text/javascript' })));
+  const src = ctx.createMediaStreamSource(stream);
+  const node = new AudioWorkletNode(ctx, 'tinyasr-capture');
+  node.port.onmessage = (ev) => {
+    if (!recording) return;
+    const samples = ev.data;
+    // Serialize audio pushes so the worker isn't flooded with overlapping calls.
+    audioChain = audioChain.then(async () => {
+      if (!recording) return;
+      try {
+        const snap = await callWorker('audio', { samples }, [samples.buffer]);
+        renderSnapshot(snap);
+      } catch (err) {
+        statusEl.textContent = 'Audio push failed: ' + (err.message || err);
       }
-      const buf = new Uint8Array(received);
-      let off = 0;
-      for (const c of chunks) { buf.set(c, off); off += c.length; }
-      onProgress && onProgress(fileName, buf.length, total, 'done', url);
-      memCache.set(fileName, buf);
-      persistCache(fileName, buf);
-      return buf;
-    } catch (e) {
-      lastErr = e;
-      onProgress && onProgress(fileName, 0, null, 'failed', url + ': ' + (e.message || e));
-    }
-  }
-  throw lastErr || new Error('download failed: ' + fileName);
+    });
+  };
+  src.connect(node);
+  // Do not connect to destination (avoids monitoring / echo).
+  if (ctx.state === 'suspended') await ctx.resume();
+  return { stream, ctx, node, src };
 }
 
-function uiProgress(fileName, received, total, stage, detail) {
-  const dl = document.getElementById('dl');
-  const text = document.getElementById('dlText');
-  const bar = document.getElementById('dlBar');
-  if (stage === 'start' || stage === 'progress') {
-    dl.classList.add('show');
-    if (total > 0) {
-      bar.max = total;
-      bar.value = received;
-      text.textContent = `Downloading ${fileName}: ${(received / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`;
-    } else {
-      bar.removeAttribute('value');
-      text.textContent = `Downloading ${fileName}…`;
-    }
-  } else if (stage === 'done') {
-    text.textContent = `Downloaded ${fileName}`;
-    setTimeout(() => dl.classList.remove('show'), 800);
-  } else if (stage === 'failed') {
-    text.textContent = `Download failed: ${detail}`;
-  }
-}
-
-async function ensurePrepared() {
-  statusEl.textContent = 'Loading models (download on first use)…';
-  // Prefetch the default models asynchronously so Prepare() hits the in-memory/IndexedDB cache.
-  for (const file of ['tinylid.bin.gz', 'silero_vad.onnx.gz', 'zh.tzf.gz']) {
-    await asyncFetchModel(file, uiProgress);
-  }
-  api.Prepare();
-  statusEl.textContent = 'Ready. Models are cached in this browser after the first download.';
-}
-
-function downsampleTo16k(input, inRate) {
-  if (inRate === 16000) return Float32Array.from(input);
-  const ratio = inRate / 16000;
-  const outLen = Math.floor(input.length / ratio);
-  const out = new Float32Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const start = Math.floor(i * ratio);
-    out[i] = input[start] || 0;
-  }
-  return out;
+function closeMic(m) {
+  try { m.node && m.node.disconnect(); } catch {}
+  try { m.src && m.src.disconnect(); } catch {}
+  try { m.stream && m.stream.getTracks().forEach(t => t.stop()); } catch {}
+  try { m.ctx && m.ctx.close(); } catch {}
 }
 
 async function startRecording() {
   if (recording) return;
-  await ensurePrepared();
-  mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  audioContext = new AudioContext();
-  source = audioContext.createMediaStreamSource(mediaStream);
-  processor = audioContext.createScriptProcessor(4096, 1, 1);
-  const inRate = audioContext.sampleRate;
-  api.StartMicSession();
-  processor.onaudioprocess = (e) => {
-    if (!recording) return;
-    const input = e.inputBuffer.getChannelData(0);
-    const pcm16 = downsampleTo16k(input, inRate);
-    // JS numbers are doubles; the .NET API takes double[].
-    const doubles = Array.from(pcm16, x => x);
-    const snap = api.PushAudio(doubles);
-    renderSnapshot(snap);
-  };
-  source.connect(processor);
-  processor.connect(audioContext.destination);
+  await callWorker('prepare');
+  media = await openMic();
+  const snap = await callWorker('start');
+  renderSnapshot(snap);
   recording = true;
   micBtn.classList.add('on');
   micFab.classList.add('on');
@@ -284,20 +228,18 @@ async function stopRecording() {
   if (!recording) return;
   recording = false;
   try {
-    const snap = api.Finish();
+    await audioChain;
+    const snap = await callWorker('stop');
     renderSnapshot(snap);
     statusEl.textContent = 'Finished.';
   } catch (e) {
-    statusEl.textContent = 'Finish failed: ' + e;
+    statusEl.textContent = 'Finish failed: ' + (e.message || e);
   }
   micBtn.classList.remove('on');
   micFab.classList.remove('on');
   micBtn.textContent = '● Record';
-  try { processor && processor.disconnect(); } catch {}
-  try { source && source.disconnect(); } catch {}
-  try { audioContext && await audioContext.close(); } catch {}
-  try { mediaStream && mediaStream.getTracks().forEach(t => t.stop()); } catch {}
-  processor = null; source = null; audioContext = null; mediaStream = null;
+  if (media) closeMic(media);
+  media = null;
 }
 
 micBtn.addEventListener('click', async () => {
@@ -310,11 +252,15 @@ micBtn.addEventListener('click', async () => {
 });
 micFab.addEventListener('click', () => micBtn.click());
 
-clearBtn.addEventListener('click', () => {
-  api.ClearText();
-  outEl.innerHTML = '<span class="empty">Start Speaking</span>';
-  lidEl.textContent = '';
-  statusEl.textContent = 'Cleared.';
+clearBtn.addEventListener('click', async () => {
+  try {
+    await callWorker('clear');
+    outEl.innerHTML = '<span class="empty">Start Speaking</span>';
+    lidEl.textContent = '';
+    statusEl.textContent = 'Cleared.';
+  } catch (e) {
+    statusEl.textContent = String(e.message || e);
+  }
 });
 
 fileInput.addEventListener('change', async () => {
@@ -324,15 +270,15 @@ fileInput.addEventListener('change', async () => {
   try {
     setBusy(true, 'Reading ' + file.name + '…');
     const buf = new Uint8Array(await file.arrayBuffer());
-    // Browser decode non-wav via WebAudio, then send as synthetic wav? For now require 16k mono wav,
-    // matching the managed WavReader, or decode any audio to 16k pcm and wrap.
     let wavBytes = buf;
     if (!(buf[0] === 0x52 && buf[8] === 0x57)) {
       statusEl.textContent = 'Decoding audio to 16 kHz mono WAV…';
       wavBytes = await decodeToWav16k(buf);
     }
     setBusy(true, 'Transcribing…');
-    const snap = api.TranscribeWav(wavBytes);
+    // Copy because we transfer the buffer.
+    const copy = wavBytes.slice();
+    const snap = await callWorker('file', { wav: copy.buffer }, [copy.buffer]);
     renderSnapshot(snap);
     statusEl.textContent = 'Done.';
   } catch (e) {
@@ -341,6 +287,18 @@ fileInput.addEventListener('change', async () => {
     setBusy(false, statusEl.textContent);
   }
 });
+
+function downsampleTo16k(input, inRate) {
+  if (inRate === 16000) return Float32Array.from(input);
+  const ratio = inRate / 16000;
+  const outLen = Math.floor(input.length / ratio);
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const start = Math.floor(i * ratio);
+    out[i] = input[start] || 0;
+  }
+  return out;
+}
 
 async function decodeToWav16k(arrayBuffer) {
   const ctx = new AudioContext();
@@ -383,13 +341,11 @@ function encodeWav16k(pcm) {
   return new Uint8Array(buf);
 }
 
-statusEl.textContent = 'Starting .NET…';
-await hydrateCache();
-const config = getConfig();
-const exports = await getAssemblyExports(config.mainAssemblyName);
-api = exports.TinyAsrApi;
-window.__tinyAsrApi = api;
-api.SetCacheImports();
-await ensurePrepared();
-setBusy(false, 'Ready. Models are cached in this browser after the first download.');
-await dotnet.runMain();
+statusEl.textContent = 'Starting .NET worker…';
+try {
+  await startWorker();
+  setBusy(false, 'Ready. Models are cached in this browser after the first download.');
+} catch (e) {
+  statusEl.textContent = 'Worker failed: ' + (e.message || e);
+  setBusy(true, statusEl.textContent);
+}

@@ -20,7 +20,7 @@ jobs:
   build:
     name: Build web
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -33,7 +33,7 @@ jobs:
 
       - name: Publish TinyAsr.Web
         run: |
-          dotnet publish src/TinyAsr.Web/TinyAsr.Web.csproj -c Release -o "${{ github.workspace }}/artifacts/web" -p:WasmBaseHref="/TinyASR.NET/"
+          dotnet publish src/TinyAsr.Web/TinyAsr.Web.csproj -c Release -o "${{ github.workspace }}/artifacts/web" -p:WasmBaseHref="/TinyASR.NET/" -p:RunAOTCompilation=true
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
