@@ -27,6 +27,10 @@ public sealed partial class AsrModel
     Lstm? _lstm;
     EouHead? _eou;
     int _left, _chunk;
+
+    /// <summary>Enables the per-search decoder-history cache (exact; only skips repeated work).</summary>
+    internal bool DecoderCacheEnabled { get; set; } = true;
+    internal DecoderCache? LastDecoderCache { get; private set; }
     readonly Fbank _fbank = new();
 
     internal int LstmHidden => _lstm?.Hidden ?? 0;
@@ -92,8 +96,10 @@ public sealed partial class AsrModel
             float[] hs = new float[_lstm.Hidden], cs = new float[_lstm.Hidden];
             _lstm.Step(EmbRow(0), hs, cs);
             foreach (uint id in ids) _lstm.Step(EmbRow(id), hs, cs);
-            float[] p = _lstm.Proj.Apply(hs, 1);
+            float[] p = BufPool.Rent(_lstm.Proj.N);
+            _lstm.Project(hs, p.AsSpan(0, _lstm.Proj.N));
             for (int i = 0; i < y.Length; i++) y[i] += _lstm.Gate * p[i];
+            BufPool.Return(p);
         }
         return (toks, _eou.Prob(last, n, y));
     }
@@ -107,7 +113,9 @@ public sealed partial class AsrModel
         }
         if (_dur is not null) return BeamTdt(enc, te, lang, beam, ctx);
         var hyps = new List<Hyp> { Hyp.Start(this, lang) };
-        BeamRnnt(enc, te, lang, hyps, 0, beam, ctx);
+        DecoderCache? rnntCache = DecoderCacheEnabled ? new DecoderCache() : null;
+        if (rnntCache is not null) LastDecoderCache = rnntCache;
+        BeamRnnt(enc, te, lang, hyps, 0, beam, ctx, rnntCache);
         if (ctx is not null)
         {
             foreach (Hyp h in hyps) h.LogP += ctx.Finalize(h.Ctx);
@@ -298,14 +306,39 @@ public sealed partial class AsrModel
         return toks;
     }
 
-    void Advance(DecodingState dec, uint id)
+    /// <summary>
+    /// Advances the decoder by one emitted token. Without a cache the state is updated in place and returned.
+    /// With a per-search <see cref="DecoderCache"/>, the next state depends only on (previous history node, token):
+    /// a repeated (node, token) returns the cached state object (treated as immutable), and a newly computed
+    /// state is stored as a private clone so later in-place updates of the live state cannot alter the cache.
+    /// </summary>
+    DecodingState Advance(DecodingState dec, uint id, DecoderCache? cache = null)
+    {
+        if (cache is null)
+        {
+            AdvanceInPlace(dec, id);
+            return dec;
+        }
+        cache.Lookups++;
+        int parent = dec.NodeId;
+        if (cache.TryGet(parent, id, out DecodingState? hit))
+        {
+            cache.Hits++;
+            return hit!;
+        }
+        DecodingState next = dec.Cached ? dec.Clone() : dec;
+        AdvanceInPlace(next, id);
+        int node = cache.Add(parent, id, next);
+        next.NodeId = node;
+        return next;
+    }
+
+    void AdvanceInPlace(DecodingState dec, uint id)
     {
         dec.Ctx.Add(id);
         if (_lstm is not null)
         {
-            float[] emb = EmbRow(id);
-            _lstm.Step(emb, dec.H, dec.C);
-            BufPool.Return(emb);
+            _lstm.Step(EmbRow(id), dec.H, dec.C);
         }
         float[] prev = dec.Out;
         bool prevPooled = dec.OutPooled;
@@ -314,12 +347,7 @@ public sealed partial class AsrModel
         if (prevPooled) BufPool.Return(prev);
     }
 
-    float[] EmbRow(uint id)
-    {
-        float[] r = BufPool.Rent(_decDim);
-        Array.Copy(_decEmb, (int)id * _decDim, r, 0, _decDim);
-        return r;
-    }
+    ReadOnlySpan<float> EmbRow(uint id) => _decEmb.AsSpan((int)id * _decDim, _decDim);
 
     float[] DecoderY(List<uint> ctx)
     {
@@ -400,9 +428,11 @@ public sealed partial class AsrModel
         int d = _decDim;
         if (_lstm is not null)
         {
-            float[] p = _lstm.Proj.ApplyPooled(h, 1);
+            float[] pb = BufPool.Rent(_lstm.Proj.N);
+            Span<float> p = pb.AsSpan(0, _lstm.Proj.N);
+            _lstm.Project(h, p);
             for (int i = 0; i < d; i++) y[i] += _lstm.Gate * p[i];
-            BufPool.Return(p);
+            BufPool.Return(pb);
         }
         if (lang < _langDec.Count) TensorUtil.Add(y.AsSpan(0, d), _langDec[lang]);
         float[] outv = _joinerDec.ApplyPooled(y.AsSpan(0, d), 1);
@@ -414,9 +444,7 @@ public sealed partial class AsrModel
     {
         if (_lstm is not null)
         {
-            float[] emb = EmbRow(0);
-            _lstm.Step(emb, h, c);
-            BufPool.Return(emb);
+            _lstm.Step(EmbRow(0), h, c);
         }
     }
 
@@ -475,7 +503,7 @@ public sealed partial class AsrModel
         return h;
     }
 
-    void BeamRnnt(float[] enc, int t, int lang, List<Hyp> hyps, uint frame0, int beam, ContextGraph? ctx)
+    void BeamRnnt(float[] enc, int t, int lang, List<Hyp> hyps, uint frame0, int beam, ContextGraph? ctx, DecoderCache? cache)
     {
         float[] ep = _joinerEnc.ApplyPooled(enc, t);
         (Linear output, uint[] ids) = _joinerOut[lang];
@@ -553,9 +581,9 @@ public sealed partial class AsrModel
             {
                 if (!hy.Pending) continue;
                 hy.Pending = false;
-                if (DecShared(hy.Dec, hy, next))
+                if (!hy.Dec.Cached && DecShared(hy.Dec, hy, next))
                     hy.Dec = hy.Dec.Clone();
-                Advance(hy.Dec, hy.Toks[^1].Id);
+                hy.Dec = Advance(hy.Dec, hy.Toks[^1].Id, cache);
             }
             BufPool.Return(hrows);
             BufPool.Return(lg);
@@ -566,6 +594,8 @@ public sealed partial class AsrModel
     List<AsrToken> BeamTdt(float[] enc, int t, int lang, int beam, ContextGraph? ctx)
     {
         if (t == 0) return [];
+        DecoderCache? cache = DecoderCacheEnabled ? new DecoderCache() : null;
+        if (cache is not null) LastDecoderCache = cache;
         float[] ep = _joinerEnc.ApplyPooled(enc, t);
         (Linear output, uint[] ids) = _joinerOut[lang];
         var buckets = new List<Hyp>[t];
@@ -618,9 +648,9 @@ public sealed partial class AsrModel
                 {
                     if (!hy.Pending) continue;
                     hy.Pending = false;
-                    if (DecShared(hy.Dec, hy, cur, done, buckets))
+                    if (!hy.Dec.Cached && DecShared(hy.Dec, hy, cur, done, buckets))
                         hy.Dec = hy.Dec.Clone();
-                    Advance(hy.Dec, hy.Toks[^1].Id);
+                    hy.Dec = Advance(hy.Dec, hy.Toks[^1].Id, cache);
                 }
 
                 var stay = new List<Hyp>();
@@ -703,9 +733,9 @@ public sealed partial class AsrModel
                 if (hy.Pending)
                 {
                     hy.Pending = false;
-                    if (DecShared(hy.Dec, hy, cur, done, buckets))
+                    if (!hy.Dec.Cached && DecShared(hy.Dec, hy, cur, done, buckets))
                         hy.Dec = hy.Dec.Clone();
-                    Advance(hy.Dec, hy.Toks[^1].Id);
+                    hy.Dec = Advance(hy.Dec, hy.Toks[^1].Id, cache);
                 }
                 if (i + 1 >= t) Push(done, hy);
                 else Push(buckets[i + 1], hy);

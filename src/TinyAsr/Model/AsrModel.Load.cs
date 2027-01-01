@@ -179,15 +179,12 @@ public sealed partial class AsrModel
             int hidden = bh.Length / 4;
             float[] bias = new float[4 * hidden];
             for (int i = 0; i < bias.Length; i++) bias[i] = bi[i] + bh[i];
-            float[] wih = w.Take("decoder.lstm.weight_ih_l0", out _);
-            float[] whh = w.Take("decoder.lstm.weight_hh_l0", out _);
-            float[] proj = w.Take("decoder.lstm_proj.weight", out _);
+            // Keep INT8 (or INT4) LSTM weights packed in QuantMatrix when the archive stores them quantized.
+            Linear ih = TensorUtil.LinearNamed(w, "decoder.lstm.weight_ih_l0", 4 * hidden, decDim, bias);
+            Linear hh = TensorUtil.LinearNamed(w, "decoder.lstm.weight_hh_l0", 4 * hidden, hidden, null);
+            Linear proj = TensorUtil.LinearNamed(w, "decoder.lstm_proj.weight", decDim, hidden, null);
             float gate = w.Scalar("decoder.lstm_gate_m.g");
-            lstm = new Lstm(
-                new Linear(wih, 4 * hidden, decDim, bias),
-                new Linear(whh, 4 * hidden, hidden, null),
-                new Linear(proj, decDim, hidden, null),
-                gate, hidden);
+            lstm = new Lstm(ih, hh, proj, gate, hidden);
         }
 
         var model = new AsrModel

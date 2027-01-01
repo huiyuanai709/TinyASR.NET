@@ -29,6 +29,26 @@ public static class TensorUtil
         return new Linear(weight, rows2, k, b);
     }
 
+    /// <summary>Loads a Linear whose weight tensor name is <paramref name="wname"/> (no ".weight" suffix is added).</summary>
+    public static Linear LinearNamed(TzfArchive w, string wname, int n, int k, float[]? bias)
+    {
+        if (w.TryTakeQuant(wname, out QuantMatrix quant, out int[] qshape))
+        {
+            int rows = qshape[0];
+            int cols = Product(qshape, 1);
+            if (rows != n || cols != k || quant.K != k || quant.N != n)
+                throw new TzfException($"quant linear '{wname}' shape mismatch");
+            return new Linear(quant, bias);
+        }
+
+        float[] weight = w.Take(wname, out int[] shape);
+        int rows2 = shape[0];
+        int cols2 = Product(shape, 1);
+        if (rows2 != n || cols2 != k)
+            throw new TzfException($"linear '{wname}' shape mismatch: got [{string.Join(',', shape)}] want n={n} k={k}");
+        return new Linear(weight, n, k, bias);
+    }
+
     public static Linear ConvLinear(TzfArchive w, string key, int cout, int cin)
     {
         int kk = 9 * cin;
