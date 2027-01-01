@@ -51,9 +51,13 @@ public sealed class SileroVad
         return FromOnnx(bytes);
     }
 
-    /// <summary>Loads a gzip-compressed Silero ONNX model from memory.</summary>
+    /// <summary>Loads a gzip-compressed Silero ONNX model from memory. Already-decompressed bytes (no 1F 8B magic) are read directly.</summary>
     public static SileroVad LoadGzip(ReadOnlySpan<byte> gzipBytes)
-        => FromOnnx(TinyAsr.IO.GzipBytes.Decompress(gzipBytes));
+        => FromOnnx(TinyAsr.IO.GzipBytes.IsGzip(gzipBytes) ? TinyAsr.IO.GzipBytes.Decompress(gzipBytes) : gzipBytes);
+
+    /// <summary>Loads a gzip or already-decompressed Silero ONNX model from memory without copying uncompressed bytes.</summary>
+    public static SileroVad LoadGzip(byte[] gzipBytes)
+        => FromOnnx(TinyAsr.IO.GzipBytes.DecompressIfGzip(gzipBytes));
 
     public static SileroVad FromOnnx(ReadOnlySpan<byte> onnx)
     {

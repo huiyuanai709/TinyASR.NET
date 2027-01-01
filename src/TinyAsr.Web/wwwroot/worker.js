@@ -1,13 +1,36 @@
 // TinyASR.NET recognition worker: hosts the .NET WebAssembly runtime off the UI thread.
 // The page posts audio / WAV bytes here and receives transcript snapshots + download progress.
 
-const DB_NAME = 'tinyasr-net-models';
+// Decompressed model cache. Entries are keyed by "<fileName>:<sha256 of the .gz>", so a model
+// update (new pinned hash) automatically misses and the stale entries are deleted on startup.
+const DB_NAME = 'tinyasr-models-v2';
 const DB_STORE = 'models';
+const LEGACY_DB_NAMES = ['tinyasr-net-models'];
 const memCache = new Map();
+const inflight = new Map();
 
 let api = null;
 let startupError = null;
 let requestSeq = 0;
+
+// Same pinned SHA-256 values as TinyAsr.Model.ModelStore.Sha256 / packaging/models.sha256.
+const MODEL_SHA256 = {
+  'zh.tzf.gz': '5c381dab6ed388ac485c957835e3fe0d67edaebf00c98163b0666dabab478eea',
+  'ja.tzf.gz': 'a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7',
+  'en-es-it-pt.tzf.gz': '7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20',
+  'yue.tzf.gz': '8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e',
+  'silero_vad.onnx.gz': '4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13',
+  'tinylid.bin.gz': '3c5a84e8ef21c8245f07a9fe1f3ea2c0bf1366b2a2db7ecc26668d491ecf8e79',
+  'tinypar.tpar.gz': 'e8b35212b43fd673de7fd86ced813fe44a2b126132a52b1c394d227e04917f4c',
+};
+
+function cacheKey(fileName) {
+  return fileName + ':' + (MODEL_SHA256[fileName] || 'unpinned');
+}
+
+function isGzip(bytes) {
+  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -18,41 +41,126 @@ function openDb() {
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('indexedDB blocked'));
   });
 }
 
+function idbRequest(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function deleteDb(name) {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.deleteDatabase(name);
+      req.onsuccess = req.onerror = req.onblocked = () => resolve();
+    } catch { resolve(); }
+  });
+}
+
+// Loads cached decompressed models into memory (C# reads them synchronously through cacheGet)
+// and removes stale entries / the legacy database that stored compressed .gz bytes.
 async function hydrateCache() {
+  for (const legacy of LEGACY_DB_NAMES) await deleteDb(legacy);
   try {
     const db = await openDb();
-    const tx = db.transaction(DB_STORE, 'readonly');
-    const store = tx.objectStore(DB_STORE);
-    const keys = await new Promise((resolve, reject) => {
-      const r = store.getAllKeys();
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-    for (const key of keys) {
-      const value = await new Promise((resolve, reject) => {
-        const r = store.get(key);
-        r.onsuccess = () => resolve(r.result);
-        r.onerror = () => reject(r.error);
-      });
-      if (value instanceof ArrayBuffer) memCache.set(key, new Uint8Array(value));
-      else if (value instanceof Uint8Array) memCache.set(key, value);
+    try {
+      const keys = await idbRequest(db.transaction(DB_STORE, 'readonly').objectStore(DB_STORE).getAllKeys());
+      const valid = new Set(Object.keys(MODEL_SHA256).map(cacheKey));
+      for (const key of keys) {
+        if (!valid.has(key)) {
+          try {
+            const tx = db.transaction(DB_STORE, 'readwrite');
+            tx.objectStore(DB_STORE).delete(key);
+            await new Promise((resolve) => { tx.oncomplete = tx.onerror = tx.onabort = () => resolve(); });
+          } catch {}
+          continue;
+        }
+        const value = await idbRequest(db.transaction(DB_STORE, 'readonly').objectStore(DB_STORE).get(key));
+        let bytes = value instanceof ArrayBuffer ? new Uint8Array(value)
+          : value instanceof Uint8Array ? value : null;
+        if (!bytes || bytes.length === 0) continue;
+        const fileName = String(key).slice(0, String(key).lastIndexOf(':'));
+        if (isGzip(bytes)) {
+          // Compressed bytes stored by the .NET fallback path: inflate natively once and rewrite.
+          try {
+            const inflated = await gunzipNative(bytes);
+            if (inflated && inflated.length > 0) {
+              bytes = inflated;
+              persistCache(fileName, inflated);
+            }
+          } catch (e) { console.warn('cached gzip inflate failed', e); }
+        }
+        memCache.set(fileName, bytes);
+      }
+    } finally {
+      db.close();
     }
-    db.close();
   } catch (e) {
     console.warn('model cache hydrate failed', e);
   }
 }
 
+// Best-effort: private browsing / quota errors must never break recognition.
 function persistCache(fileName, bytes) {
   openDb().then(db => {
-    const tx = db.transaction(DB_STORE, 'readwrite');
-    tx.objectStore(DB_STORE).put(bytes.slice().buffer, fileName);
-    tx.oncomplete = () => db.close();
-    tx.onerror = () => db.close();
+    try {
+      const tx = db.transaction(DB_STORE, 'readwrite');
+      const buf = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer
+        : bytes.slice().buffer;
+      tx.objectStore(DB_STORE).put(buf, cacheKey(fileName));
+      tx.oncomplete = () => db.close();
+      tx.onerror = () => db.close();
+      tx.onabort = () => db.close();
+    } catch { db.close(); }
   }).catch(() => {});
+}
+
+async function sha256Hex(bytes) {
+  if (!self.crypto || !crypto.subtle) return null;
+  const view = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? bytes : bytes.slice();
+  const digest = await crypto.subtle.digest('SHA-256', view);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Native gzip decompression in the browser. Returns null when DecompressionStream is unavailable.
+async function gunzipNative(bytes) {
+  if (typeof DecompressionStream !== 'function') return null;
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+// Turns downloaded .gz bytes into what gets handed to .NET: verified, then natively decompressed.
+async function prepareModelBytes(fileName, gz, url) {
+  const expected = MODEL_SHA256[fileName];
+  if (expected && isGzip(gz)) {
+    const actual = await sha256Hex(gz);
+    if (actual && actual !== expected) throw new Error('SHA-256 mismatch (got ' + actual + ')');
+  }
+  if (!isGzip(gz)) {
+    // Already decompressed (e.g. transparent content decoding); hand it over as-is.
+    memCache.set(fileName, gz);
+    persistCache(fileName, gz);
+    return gz;
+  }
+  let out = gz;
+  try {
+    postDownload(fileName, gz.length, gz.length, 'decompress', url);
+    const inflated = await gunzipNative(gz);
+    if (inflated && inflated.length > 0) out = inflated;
+  } catch (e) {
+    console.warn('native gzip decompression failed, falling back to .NET', e);
+    out = gz;
+  }
+  memCache.set(fileName, out);
+  // Only cache decompressed bytes; compressed fallback bytes stay in memory for this session.
+  if (out !== gz) persistCache(fileName, out);
+  return out;
 }
 
 function postDownload(fileName, received, total, stage, detail) {
@@ -75,8 +183,15 @@ const MODEL_BASES = [
 
 let sameOriginModelsBase = '';
 
-async function asyncFetchModel(fileName) {
-  if (memCache.has(fileName) && memCache.get(fileName).length > 0) return memCache.get(fileName);
+function asyncFetchModel(fileName) {
+  if (memCache.has(fileName) && memCache.get(fileName).length > 0) return Promise.resolve(memCache.get(fileName));
+  if (inflight.has(fileName)) return inflight.get(fileName);
+  const p = downloadModel(fileName).finally(() => inflight.delete(fileName));
+  inflight.set(fileName, p);
+  return p;
+}
+
+async function downloadModel(fileName) {
   let lastErr = null;
   for (const base of MODEL_BASES) {
     const root = typeof base === 'function' ? base(sameOriginModelsBase) : base;
@@ -87,30 +202,28 @@ async function asyncFetchModel(fileName) {
       const res = await fetch(url);
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const total = Number(res.headers.get('content-length')) || 0;
+      let buf;
       if (!res.body || !res.body.getReader) {
-        const buf = new Uint8Array(await res.arrayBuffer());
-        postDownload(fileName, buf.length, total || buf.length, 'done', url);
-        memCache.set(fileName, buf);
-        persistCache(fileName, buf);
-        return buf;
+        buf = new Uint8Array(await res.arrayBuffer());
+      } else {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let received = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.length;
+          postDownload(fileName, received, total, 'progress', url);
+        }
+        buf = new Uint8Array(received);
+        let off = 0;
+        for (const c of chunks) { buf.set(c, off); off += c.length; }
+        chunks.length = 0;
       }
-      const reader = res.body.getReader();
-      const chunks = [];
-      let received = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        received += value.length;
-        postDownload(fileName, received, total, 'progress', url);
-      }
-      const buf = new Uint8Array(received);
-      let off = 0;
-      for (const c of chunks) { buf.set(c, off); off += c.length; }
+      const out = await prepareModelBytes(fileName, buf, url);
       postDownload(fileName, buf.length, total || buf.length, 'done', url);
-      memCache.set(fileName, buf);
-      persistCache(fileName, buf);
-      return buf;
+      return out;
     } catch (e) {
       lastErr = e;
       postDownload(fileName, 0, 0, 'failed', url + ': ' + (e && e.message ? e.message : e));
@@ -120,9 +233,8 @@ async function asyncFetchModel(fileName) {
 }
 
 async function ensurePrepared() {
-  for (const file of ['tinylid.bin.gz', 'silero_vad.onnx.gz', 'zh.tzf.gz']) {
-    await asyncFetchModel(file);
-  }
+  // Download the startup models in parallel; progress for each file is reported as it streams.
+  await Promise.all(['tinylid.bin.gz', 'silero_vad.onnx.gz', 'zh.tzf.gz'].map(f => asyncFetchModel(f)));
   api.Prepare();
 }
 
@@ -155,7 +267,10 @@ async function initialize(dotnetJsUrl, pageOrigin) {
         },
         cacheSet: (fileName, data) => {
           const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          if (memCache.has(fileName) && memCache.get(fileName).length > 0 && !isGzip(memCache.get(fileName))) return;
           memCache.set(fileName, bytes);
+          // .NET stores the bytes it loaded (models it downloaded itself are still .gz);
+          // compressed entries are inflated natively and rewritten on the next startup.
           persistCache(fileName, bytes);
         },
         fetch: (url) => {
@@ -185,6 +300,21 @@ async function initialize(dotnetJsUrl, pageOrigin) {
     startupError = err && err.message ? err.message : String(err);
     console.error('[TinyASR worker] init failed', err);
     self.postMessage({ type: 'ready', error: startupError });
+  }
+}
+
+// Models that .NET downloaded itself (e.g. the English model after language detection) arrive
+// compressed through cacheSet. Inflate them natively and persist the decompressed bytes.
+async function inflateCompressedCacheEntries() {
+  for (const [fileName, bytes] of Array.from(memCache.entries())) {
+    if (!isGzip(bytes)) continue;
+    try {
+      const inflated = await gunzipNative(bytes);
+      if (inflated && inflated.length > 0) {
+        memCache.set(fileName, inflated);
+        persistCache(fileName, inflated);
+      }
+    } catch (e) { console.warn('cached gzip inflate failed', e); }
   }
 }
 
@@ -221,17 +351,23 @@ self.addEventListener('message', async (e) => {
         // Copy into a plain array the JSExport marshaller accepts as float[].
         const arr = new Float32Array(pcm.length);
         arr.set(pcm);
-        reply(requestId, { result: api.PushAudio(arr) });
+        const result = api.PushAudio(arr);
+        if (Array.from(memCache.values()).some(isGzip)) await inflateCompressedCacheEntries();
+        reply(requestId, { result });
         break;
       }
       case 'stop':
-        reply(requestId, { result: api.Finish() });
+        const result = api.Finish();
+        await inflateCompressedCacheEntries();
+        reply(requestId, { result });
         break;
       case 'file': {
         const bytes = data.wav instanceof Uint8Array
           ? data.wav
           : new Uint8Array(data.wav);
-        reply(requestId, { result: api.TranscribeWav(bytes) });
+        const result = api.TranscribeWav(bytes);
+        await inflateCompressedCacheEntries();
+        reply(requestId, { result });
         break;
       }
       case 'clear':

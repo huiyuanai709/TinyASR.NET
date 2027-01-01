@@ -38,8 +38,14 @@ public sealed partial class AsrModel
     /// <summary>Loads a gzip-compressed TZF model from memory.</summary>
     public static AsrModel LoadGzip(ReadOnlySpan<byte> gzipBytes) => FromArchive(Tzf.TzfArchive.LoadGzip(gzipBytes));
 
+    /// <summary>Loads a gzip-compressed or already-decompressed TZF model from memory (uncompressed bytes are not copied).</summary>
+    public static AsrModel LoadGzip(byte[] gzipBytes) => FromArchive(Tzf.TzfArchive.LoadGzip(gzipBytes));
+
     /// <summary>Loads raw or gzip TZF model bytes.</summary>
     public static AsrModel LoadBytes(ReadOnlySpan<byte> data) => FromArchive(Tzf.TzfArchive.LoadBytes(data));
+
+    /// <summary>Loads raw or gzip TZF model bytes (uncompressed bytes are not copied).</summary>
+    public static AsrModel LoadBytes(byte[] data) => FromArchive(Tzf.TzfArchive.LoadBytes(data));
 
     public int ResolveLang(string lang)
     {
@@ -75,6 +81,13 @@ public sealed partial class AsrModel
 
     /// <summary>Loads a gzip tinypar model from memory; returns null on failure.</summary>
     public static TinyPar? TryLoadParagraphModelBytes(ReadOnlySpan<byte> gzipBytes)
+    {
+        try { return TinyPar.LoadGzip(gzipBytes); }
+        catch { return null; }
+    }
+
+    /// <summary>Loads a gzip or already-decompressed tinypar model from memory; returns null on failure.</summary>
+    public static TinyPar? TryLoadParagraphModelBytes(byte[] gzipBytes)
     {
         try { return TinyPar.LoadGzip(gzipBytes); }
         catch { return null; }

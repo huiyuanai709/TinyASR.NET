@@ -110,23 +110,54 @@ public sealed class TzfArchive
         return Parse(bytes);
     }
 
-    /// <summary>Loads a gzip-compressed TZF archive from memory (browser / download cache).</summary>
+    /// <summary>
+    /// Loads a gzip-compressed TZF archive from memory (browser / download cache).
+    /// Already-decompressed TZF bytes (no 1F 8B magic) are parsed directly.
+    /// </summary>
     public static TzfArchive LoadGzip(ReadOnlySpan<byte> gzipBytes)
     {
+        if (!TinyAsr.IO.GzipBytes.IsGzip(gzipBytes))
+            return Parse(gzipBytes);
         byte[] bytes = TinyAsr.IO.GzipBytes.Decompress(gzipBytes);
-        return Parse(bytes);
+        return ParseOwned(bytes);
+    }
+
+    /// <summary>
+    /// Loads a gzip-compressed TZF archive from memory. Already-decompressed TZF bytes (no 1F 8B magic)
+    /// are parsed directly from <paramref name="gzipBytes"/> without copying the archive.
+    /// </summary>
+    public static TzfArchive LoadGzip(byte[] gzipBytes)
+    {
+        ArgumentNullException.ThrowIfNull(gzipBytes);
+        if (!TinyAsr.IO.GzipBytes.IsGzip(gzipBytes))
+            return ParseOwned(gzipBytes);
+        return ParseOwned(TinyAsr.IO.GzipBytes.Decompress(gzipBytes));
     }
 
     /// <summary>Loads raw or gzip TZF bytes. Gzip is detected by the 1F 8B magic.</summary>
     public static TzfArchive LoadBytes(ReadOnlySpan<byte> data)
     {
-        byte[] bytes = TinyAsr.IO.GzipBytes.DecompressIfGzip(data);
-        return Parse(bytes);
+        if (!TinyAsr.IO.GzipBytes.IsGzip(data))
+            return Parse(data);
+        return ParseOwned(TinyAsr.IO.GzipBytes.Decompress(data, gzip: true));
     }
 
-    public static TzfArchive Parse(ReadOnlySpan<byte> data)
+    /// <summary>Loads raw or gzip TZF bytes without copying the archive when it is not gzip.</summary>
+    public static TzfArchive LoadBytes(byte[] data)
     {
-        var r = new Cursor(data);
+        ArgumentNullException.ThrowIfNull(data);
+        if (!TinyAsr.IO.GzipBytes.IsGzip(data))
+            return ParseOwned(data);
+        return ParseOwned(TinyAsr.IO.GzipBytes.Decompress(data, gzip: true));
+    }
+
+    public static TzfArchive Parse(ReadOnlySpan<byte> data) => ParseCore(new Cursor(data.ToArray()));
+
+    /// <summary>Parses an uncompressed TZF archive, reading directly from <paramref name="data"/> without copying it.</summary>
+    static TzfArchive ParseOwned(byte[] data) => ParseCore(new Cursor(data));
+
+    static TzfArchive ParseCore(Cursor r)
+    {
         Span<byte> magicBuf = stackalloc byte[4];
         r.ReadExact(magicBuf);
         string magic = Encoding.ASCII.GetString(magicBuf);
@@ -284,7 +315,7 @@ public sealed class TzfArchive
     {
         readonly byte[] _data;
         int _pos;
-        public Cursor(ReadOnlySpan<byte> data) => _data = data.ToArray();
+        public Cursor(byte[] data) => _data = data;
 
         public void ReadExact(Span<byte> dst)
         {

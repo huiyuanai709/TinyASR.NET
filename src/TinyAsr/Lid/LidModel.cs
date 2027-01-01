@@ -44,9 +44,13 @@ public sealed partial class LidModel
         return FromBytes(bytes);
     }
 
-    /// <summary>Loads a gzip-compressed tinylid model from memory.</summary>
+    /// <summary>Loads a gzip-compressed tinylid model from memory. Already-decompressed bytes (no 1F 8B magic) are read directly.</summary>
     public static LidModel LoadGzip(ReadOnlySpan<byte> gzipBytes)
-        => FromBytes(TinyAsr.IO.GzipBytes.Decompress(gzipBytes));
+        => FromBytes(TinyAsr.IO.GzipBytes.IsGzip(gzipBytes) ? TinyAsr.IO.GzipBytes.Decompress(gzipBytes) : gzipBytes);
+
+    /// <summary>Loads a gzip or already-decompressed tinylid model from memory without copying uncompressed bytes.</summary>
+    public static LidModel LoadGzip(byte[] gzipBytes)
+        => FromBytes(TinyAsr.IO.GzipBytes.DecompressIfGzip(gzipBytes));
 
     public static LidModel FromBytes(ReadOnlySpan<byte> buf)
     {

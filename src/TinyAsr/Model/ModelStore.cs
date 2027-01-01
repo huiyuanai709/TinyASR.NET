@@ -240,6 +240,11 @@ public static class ModelStore
 
     static bool BytesHashMatches(byte[] data, string fileName)
     {
+        // Browser cache entries may hold the model already decompressed (native DecompressionStream).
+        // The pinned SHA-256 covers the .gz file, so it can only be checked for gzip bytes; the web
+        // worker verifies the .gz hash before decompressing and caching.
+        if (fileName.EndsWith(".gz", StringComparison.OrdinalIgnoreCase) && !TinyAsr.IO.GzipBytes.IsGzip(data))
+            return true;
         if (!Sha256.TryGetValue(fileName, out string? expected)) return true;
         return string.Equals(Convert.ToHexStringLower(SHA256.HashData(data)), expected, StringComparison.OrdinalIgnoreCase);
     }

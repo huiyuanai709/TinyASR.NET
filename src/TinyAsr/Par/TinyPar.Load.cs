@@ -59,8 +59,13 @@ public sealed partial class TinyPar
     }
 
     /// <summary>Loads a gzip-compressed tinypar model from memory.</summary>
+    /// <summary>Loads a gzip-compressed tinypar model from memory. Already-decompressed bytes (no 1F 8B magic) are read directly.</summary>
     public static TinyPar LoadGzip(ReadOnlySpan<byte> gzipBytes)
-        => FromBytes(TinyAsr.IO.GzipBytes.Decompress(gzipBytes));
+        => FromBytes(TinyAsr.IO.GzipBytes.IsGzip(gzipBytes) ? TinyAsr.IO.GzipBytes.Decompress(gzipBytes) : gzipBytes);
+
+    /// <summary>Loads a gzip or already-decompressed tinypar model from memory without copying uncompressed bytes.</summary>
+    public static TinyPar LoadGzip(byte[] gzipBytes)
+        => FromBytes(TinyAsr.IO.GzipBytes.DecompressIfGzip(gzipBytes));
 
     public static TinyPar FromBytes(ReadOnlySpan<byte> data)
     {
