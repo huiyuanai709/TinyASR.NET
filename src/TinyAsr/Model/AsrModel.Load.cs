@@ -9,6 +9,21 @@ public sealed partial class AsrModel
 {
     static AsrModel FromArchive(TzfArchive w)
     {
+        // Keep expanded codes until every load-time SelectRows / Materialize /
+        // PermuteColumns has finished, then drop the copies covered by SIMD panels.
+        TinyAsr.Kernels.QuantMatrix.BeginDeferredTrim();
+        try
+        {
+            return FromArchiveCore(w);
+        }
+        finally
+        {
+            TinyAsr.Kernels.QuantMatrix.EndDeferredTrim();
+        }
+    }
+
+    static AsrModel FromArchiveCore(TzfArchive w)
+    {
         bool isZap = (w.Text.TryGetValue("arch", out string? arch) && arch == "zapformer") ||
                      (w.Config.TryGetValue("arch", out int ai) && ai == 1);
 

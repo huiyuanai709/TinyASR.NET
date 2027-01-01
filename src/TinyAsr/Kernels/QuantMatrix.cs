@@ -62,7 +62,37 @@ public sealed partial class QuantMatrix
         {
             PackWasmPanels(n, k, group, codes, scales, out _wasmPackedCodes, out _packedScales);
         }
-        TrimExpandedCodesAfterPack();
+        if (DeferredTrimDepth > 0)
+        {
+            // Model loading still reads expanded codes (SelectRows / Materialize /
+            // PermuteColumns). Trimming now would make those calls rebuild a full
+            // expanded copy and raise the load-time peak, so defer until the load ends.
+            (_deferredTrim ??= new List<QuantMatrix>()).Add(this);
+        }
+        else
+        {
+            TrimExpandedCodesAfterPack();
+        }
+    }
+
+    [ThreadStatic] static int DeferredTrimDepth;
+    [ThreadStatic] static List<QuantMatrix>? _deferredTrim;
+
+    /// <summary>
+    /// Starts a model-load scope in which newly packed matrices keep their expanded
+    /// codes until <see cref="EndDeferredTrim"/> releases them.
+    /// </summary>
+    internal static void BeginDeferredTrim() => DeferredTrimDepth++;
+
+    /// <summary>Ends a model-load scope and trims expanded codes of matrices packed inside it.</summary>
+    internal static void EndDeferredTrim()
+    {
+        if (DeferredTrimDepth > 0) DeferredTrimDepth--;
+        if (DeferredTrimDepth != 0) return;
+        List<QuantMatrix>? pending = _deferredTrim;
+        _deferredTrim = null;
+        if (pending is null) return;
+        foreach (QuantMatrix m in pending) m.TrimExpandedCodesAfterPack();
     }
 
     /// <summary>
