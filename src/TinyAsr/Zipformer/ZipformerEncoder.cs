@@ -97,7 +97,8 @@ sealed class AttnWeights
         int np = left + 2 * t - 1;
         float[] p = _pos.ApplyPooled(pe, np);
         float[] output = BufPool.Rent(h * t * tk);
-        for (int hh = 0; hh < h; hh++)
+        bool[] maskedArr = masked.ToArray();
+        void HeadScores(int hh)
         {
             // content scores (SIMD dots)
             for (int i = 0; i < t; i++)
@@ -125,11 +126,15 @@ sealed class AttnWeights
                 Span<float> srow = output.AsSpan(row, tk);
                 for (int j = 0; j < tk; j++)
                 {
-                    if (j < masked.Length && masked[j]) srow[j] = float.NegativeInfinity;
+                    if (j < maskedArr.Length && maskedArr[j]) srow[j] = float.NegativeInfinity;
                 }
                 SimdOps.SoftmaxInPlaceAllowAllMasked(srow);
             }
         }
+        if (!OperatingSystem.IsBrowser() && Environment.ProcessorCount > 1 && h > 1 && (long)h * t * tk * (qd + pd) >= 200_000)
+            System.Threading.Tasks.Parallel.For(0, h, HeadScores);
+        else
+            for (int hh = 0; hh < h; hh++) HeadScores(hh);
         BufPool.Return(y);
         BufPool.Return(k);
         if (!ReferenceEquals(keys, k)) BufPool.Return(keys);
@@ -152,7 +157,9 @@ sealed class SelfAttn
         int d = _inp.N / _heads;
         float[] o = BufPool.Rent(t * _heads * d);
         int vd = _inp.N;
-        for (int hh = 0; hh < _heads; hh++)
+        int headsL = _heads;
+        float[] wtsArr = wts.ToArray();
+        void HeadMix(int hh)
         {
             for (int i = 0; i < t; i++)
             {
@@ -161,12 +168,16 @@ sealed class SelfAttn
                 int wBase = hh * t * tk + i * tk;
                 for (int j = 0; j < tk; j++)
                 {
-                    float a = wts[wBase + j];
+                    float a = wtsArr[wBase + j];
                     if (a == 0f) continue;
                     SimdOps.AddScaled(oi, v.AsSpan(j * vd + hh * d, d), a);
                 }
             }
         }
+        if (!OperatingSystem.IsBrowser() && Environment.ProcessorCount > 1 && headsL > 1 && (long)headsL * t * tk * d >= 200_000)
+            System.Threading.Tasks.Parallel.For(0, headsL, HeadMix);
+        else
+            for (int hh = 0; hh < headsL; hh++) HeadMix(hh);
         float[] y = _out.ApplyPooled(o.AsSpan(0, t * _heads * d), t);
         TensorUtil.Add(x.Slice(0, t * _out.N), y.AsSpan(0, t * _out.N));
         BufPool.Return(o);

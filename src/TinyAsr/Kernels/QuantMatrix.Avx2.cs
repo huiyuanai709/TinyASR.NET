@@ -214,7 +214,7 @@ public sealed partial class QuantMatrix
             int nPanels = n >> 2;
             if (nPanels > 0 && _packedScales is not null)
             {
-                bool useParallel = !OperatingSystem.IsBrowser() && nPanels >= 16 && (long)m * n * k >= 4_000_000 && (m >= 16 || nPanels >= 256) && Environment.ProcessorCount > 1;
+                bool useParallel = !OperatingSystem.IsBrowser() && nPanels >= 16 && (long)m * n * k >= 1_000_000 && (m >= 16 || nPanels >= 256) && Environment.ProcessorCount > 1;
                 if (useParallel)
                 {
                     if (useInt4Offset)
